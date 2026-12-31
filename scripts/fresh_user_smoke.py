@@ -1017,6 +1017,7 @@ def self_test() -> int:
 
         report_crash_case(report, failures)
         report_env_case(tmp / "envcase", report, failures)
+        report_known_folder_case(tmp / "knownfolders", report, failures)
         report_state_case(report, failures)
 
     if failures:
@@ -1101,6 +1102,33 @@ def report_env_case(root: Path, report: Report, failures: list[str]) -> None:
         report.fail(f"emit-env covers the isolation set: {detail}")
     else:
         report.ok(f"emit-env covers the isolation set: {len(env)} keys, all absolute under root")
+
+
+def report_known_folder_case(root: Path, report: Report, failures: list[str]) -> None:
+    """Windows known folders must exist where the isolated profile puts them.
+
+    The app finds its data directory through `SHGetKnownFolderPath`, which
+    ignores `APPDATA`/`LOCALAPPDATA`: it expands `%USERPROFILE%\\AppData\\...`
+    and fails when that directory does not exist. The app then panics in
+    `setup`, after its webview has already opened the debug port, so every
+    WebDriver session dies with "the browser has closed the connection" (#50).
+    """
+    prepare(root, Report(), [])
+    env = isolation_env(root)
+    profile = Path(env["USERPROFILE"])
+    wrong = [
+        f"{name}={env[name]}, want an existing {want}"
+        for name, want in (
+            ("APPDATA", profile / "AppData" / "Roaming"),
+            ("LOCALAPPDATA", profile / "AppData" / "Local"),
+        )
+        if Path(env[name]) != want or not want.is_dir()
+    ]
+    if wrong:
+        failures.append("known folders")
+        report.fail(f"known folders: {'; '.join(wrong)}")
+    else:
+        report.ok("known folders: AppData exists under the isolated USERPROFILE")
 
 
 # --------------------------------------------------------------------------
