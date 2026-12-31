@@ -128,7 +128,7 @@ fn runtimes_state_is_carried_by_text_not_colour() {
         RuntimeValidation::Unrecognised,
     ] {
         let v = view(&with_spare(validation), &disk());
-        assert!(!row(&v, "7.13.0").check_label.trim().is_empty());
+        assert_ne!(row(&v, "7.13.0").check_label.trim(), "");
     }
 }
 
@@ -340,7 +340,7 @@ fn runtimes_controller_refuses_a_blocked_removal_before_any_plan_exists() {
             reason: BlockReason::Active
         }
     );
-    assert!(!refused.user_message().trim().is_empty());
+    assert_ne!(refused.user_message().trim(), "");
     assert!(h.cli.invocations().is_empty(), "the CLI was invoked anyway");
     assert!(h.audit().is_empty(), "a refusal is not an operation");
 }
@@ -362,7 +362,7 @@ fn runtimes_controller_refuses_activating_an_unvalidated_version() {
             reason: BlockReason::Unvalidated
         }
     );
-    assert!(h.cli.invocations().is_empty());
+    assert!(h.cli.invocations().is_empty(), "the CLI was invoked");
 }
 
 #[test]
@@ -406,7 +406,7 @@ fn runtimes_activation_requires_a_reviewed_plan() {
     assert_eq!(stages, ["validate", "activate"], "check before switch");
     assert!(plan.digest_is_intact());
     // Nothing ran yet.
-    assert!(h.cli.invocations().is_empty());
+    assert!(h.cli.invocations().is_empty(), "the CLI was invoked");
 
     let sink = RecordingSink::new();
     h.controller
@@ -769,7 +769,10 @@ fn runtimes_catalog_absent_block_reads_as_never_fetched() {
     s.available_versions = None;
     let v = view(&s, &disk());
     assert_eq!(v.catalog.state, super::CatalogState::NeverFetched);
-    assert!(v.catalog.entries.is_empty());
+    assert!(
+        v.catalog.entries.is_empty(),
+        "the catalog should have no entries"
+    );
     assert_eq!(v.catalog.checked_at_unix_ms, None);
     assert_eq!(v.catalog.notice, None);
 }
@@ -802,7 +805,7 @@ fn runtimes_catalog_freshness_states_carry_a_notice_and_keep_entries() {
             .catalog
             .notice
             .unwrap_or_else(|| panic!("{expected:?} has no notice"));
-        assert!(!notice.is_empty());
+        assert_ne!(notice, "");
     }
 }
 
@@ -829,7 +832,7 @@ fn runtimes_catalog_without_a_valid_family_offers_no_install() {
     let mut s = snapshot_named("healthy");
     s.gpu.therock_family = None;
     let v = view(&s, &disk());
-    assert!(!v.catalog.entries.is_empty());
+    assert!(!v.catalog.entries.is_empty(), "the catalog has no entries");
     for entry in &v.catalog.entries {
         assert!(entry.install_request.is_none(), "{} offered", entry.version);
     }

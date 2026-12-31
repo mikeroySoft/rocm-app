@@ -250,7 +250,7 @@ fn controller_rejects_an_expired_plan() {
             .execute(&approval_for(&plan), &RecordingSink::new()),
         Err(ControllerError::PlanExpired)
     );
-    assert!(h.cli.invocations().is_empty());
+    assert!(h.cli.invocations().is_empty(), "the CLI was invoked");
 }
 
 #[test]
@@ -264,7 +264,7 @@ fn controller_rejects_a_modified_plan() {
         h.controller.execute(&approval, &RecordingSink::new()),
         Err(ControllerError::PlanModified)
     );
-    assert!(h.cli.invocations().is_empty());
+    assert!(h.cli.invocations().is_empty(), "the CLI was invoked");
 }
 
 #[test]
@@ -281,7 +281,7 @@ fn controller_rejects_an_approval_for_a_different_operation() {
         h.controller.execute(&approval, &RecordingSink::new()),
         Err(ControllerError::OperationMismatch)
     );
-    assert!(h.cli.invocations().is_empty());
+    assert!(h.cli.invocations().is_empty(), "the CLI was invoked");
 }
 
 #[test]
@@ -301,7 +301,7 @@ fn controller_rejects_a_plan_whose_machine_changed() {
             .execute(&approval_for(&plan), &RecordingSink::new()),
         Err(ControllerError::SnapshotChanged)
     );
-    assert!(h.cli.invocations().is_empty());
+    assert!(h.cli.invocations().is_empty(), "the CLI was invoked");
 }
 
 #[test]
@@ -318,7 +318,7 @@ fn controller_every_rejection_is_actionable() {
         },
     ] {
         let message = error.user_message();
-        assert!(!message.is_empty());
+        assert_ne!(message, "");
         assert!(
             !message.contains("Err("),
             "leaked debug formatting: {message}"
@@ -684,7 +684,7 @@ fn controller_refuses_to_plan_a_mutation_on_an_unsupported_host() {
         matches!(result, Err(ControllerError::Request(_))),
         "WSL must not even reach a review screen, got {result:?}"
     );
-    assert!(h.cli.invocations().is_empty());
+    assert!(h.cli.invocations().is_empty(), "the CLI was invoked");
 }
 
 #[test]

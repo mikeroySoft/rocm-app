@@ -208,7 +208,10 @@ fn onboarding_first_view_copy_hides_backend_identifiers() {
 /// machine.
 #[test]
 fn onboarding_recommendation_lists_unmanaged_installs() {
-    assert!(ready("setup-required").unmanaged_paths.is_empty());
+    assert!(
+        ready("setup-required").unmanaged_paths.is_empty(),
+        "a machine with no legacy ROCm listed unmanaged paths"
+    );
 
     let mut snapshot = snapshot_named("setup-required");
     snapshot.legacy_rocm = snapshot_named("attention").legacy_rocm;
@@ -688,7 +691,7 @@ fn onboarding_every_run_reaches_exactly_one_result() {
     };
     // A failure the user can act on: a plain message plus a recoverable flag.
     assert!(error.recoverable);
-    assert!(!error.message.is_empty());
+    assert_ne!(error.message, "");
 }
 
 // ---------------------------------------------------------------------------

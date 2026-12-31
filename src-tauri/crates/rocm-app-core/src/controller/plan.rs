@@ -400,7 +400,7 @@ mod tests {
     fn controller_plan_is_sealed_with_an_intact_digest() {
         let plan = plan_at(1_000);
         assert!(plan.digest_is_intact());
-        assert!(!plan.digest().as_str().is_empty());
+        assert_ne!(plan.digest().as_str(), "");
     }
 
     #[test]
