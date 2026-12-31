@@ -43,6 +43,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import hashlib
 import json
@@ -80,6 +81,16 @@ MARKER_RE = re.compile(MARKER_PREFIX + r"[0-9a-f]{16}")
 # and the leak scan must skip it: it is the one file that legitimately holds
 # every marker token.
 MANIFEST_NAME = "isolation.json"
+
+# The Windows login item, which no variable below can isolate: `HKCU` belongs to
+# the logged-on user, and a release build registers itself on launch. These are
+# the two values the autostart plugin writes, both named after the product.
+LOGIN_ITEM_NAME = "rocm-app"
+LOGIN_ITEM_KEYS = (
+    r"Software\Microsoft\Windows\CurrentVersion\Run",
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
+)
+LOGIN_ITEM_RECORD = "login-item.txt"
 
 # Every variable that has to point inside the scratch root, and the
 # subdirectory each one gets. `HOME`/`USERPROFILE` share a directory on
@@ -284,6 +295,53 @@ def plant_sentinel(directory: Path) -> dict[str, object]:
 
 
 # --------------------------------------------------------------------------
+# The Windows login item
+# --------------------------------------------------------------------------
+
+
+def read_login_item(subkey: str) -> tuple[object, int] | None:
+    """The registry value and its type, or None when it does not exist."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as key:
+            return winreg.QueryValueEx(key, LOGIN_ITEM_NAME)
+    except FileNotFoundError:
+        return None
+
+
+def record_login_item(root: Path) -> None:
+    """Remember the real login item before the app under test can replace it."""
+    if winreg is None:
+        return
+    saved = {subkey: read_login_item(subkey) for subkey in LOGIN_ITEM_KEYS}
+    # A Python literal, because one of the two values is bytes.
+    (root / LOGIN_ITEM_RECORD).write_text(repr(saved), encoding="utf-8")
+
+
+def restore_login_item(root: Path, report: Report) -> None:
+    """Put the recorded login item back, once.
+
+    The record is deleted afterwards, so verifying an old root again cannot
+    undo a choice the user has made since.
+    """
+    record = root / LOGIN_ITEM_RECORD
+    if winreg is None or not record.is_file():
+        return
+    for subkey, saved in ast.literal_eval(record.read_text(encoding="utf-8")).items():
+        if read_login_item(subkey) == saved:
+            continue
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE
+        ) as key:
+            if saved is None:
+                winreg.DeleteValue(key, LOGIN_ITEM_NAME)
+            else:
+                value, kind = saved
+                winreg.SetValueEx(key, LOGIN_ITEM_NAME, 0, kind, value)
+        report.ok(f"login item {'removed from' if saved is None else 'restored in'} HKCU\\{subkey}")
+    record.unlink()
+
+
+# --------------------------------------------------------------------------
 # --prepare
 # --------------------------------------------------------------------------
 
@@ -294,6 +352,7 @@ def prepare(root: Path, report: Report, user_dirs: list[Path] | None = None) -> 
     for directory in env_dirs(base):
         directory.mkdir(parents=True, exist_ok=True)
     report.ok(f"created {len(env_dirs(base))} isolated directories under {base}")
+    record_login_item(base)
 
     candidates = real_user_dirs() if user_dirs is None else [Path(p) for p in user_dirs]
     sentinels = []
@@ -455,6 +514,7 @@ def check_usage(root: Path, allow_unused: bool, report: Report) -> None:
 
 def verify(root: Path, scans: list[Path], allow_unused: bool, report: Report) -> None:
     base = root.resolve()
+    restore_login_item(base, report)
     manifest = load_manifest(base)
     sentinels = list(manifest.get("sentinels", []))
     report.head(f"verify {base}")
@@ -897,6 +957,9 @@ def smoke(args: argparse.Namespace) -> int:
         # the next run's display number.
         stop_process(app_proc)
         stop_process(xvfb_proc)
+        # Also here, for a run that never reached `verify`. Before the root is
+        # removed: if this raises, the record is still there to restore from.
+        restore_login_item(root, report)
         if args.keep:
             report.note(f"kept scratch root {root}")
         else:
