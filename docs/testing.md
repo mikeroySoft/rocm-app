@@ -59,20 +59,23 @@ in reality.
 
 What CI proves on `windows-latest` today: the NSIS installer builds,
 installs, and the installed `rocm.exe` / `rocmd.exe` run and hash-match
-`compatibility.json` (`package (windows nsis)`); the bare app launches under
-fully isolated roots, creates its state, and survives (the fresh-user smoke
-inside `desktop e2e (windows)`); and a WebDriver session can be created
-against the app — the debug port opens when a driver asks (see
-`build_declared_windows` in `src-tauri/src/lib.rs`), msedgedriver attaches,
-and the first spec assertions pass.
+`compatibility.json` (`package (windows nsis)`); and a WebDriver session can be
+created against the app — the debug port opens when a driver asks (see
+`build_declared_windows` in `src-tauri/src/lib.rs`) and msedgedriver attaches.
 
-What it does not prove yet: the full scenario suite. Windows sessions
-currently collapse partway through a spec ("invalid session id: the browser
-has closed the connection"), so `desktop e2e (windows)` is red and Windows
-desktop-e2e coverage must be treated as **absent** until that job is green.
-The breadcrumb trail lives in the job itself: a direct-msedgedriver probe
-step logs the driver's own words on every run, and `e2e-windows-artifacts`
-carries the sandbox, the driver log, and the WebView2 profile.
+The bare-app smoke and the scenario suite inside `desktop e2e (windows)` prove
+something only when that job is green; until then, treat Windows desktop-e2e
+coverage as **absent**. The breadcrumb trail lives in the job itself: a
+direct-msedgedriver probe step logs the driver's own words on every run, and
+`e2e-windows-artifacts` carries the sandbox, the driver log, and the WebView2
+profile.
+
+An isolated Windows profile needs real `AppData\Roaming` and `AppData\Local`
+directories under its `USERPROFILE`. The app resolves its data directory
+through `SHGetKnownFolderPath`, which ignores `APPDATA` and fails when the
+directory is missing; the app then exits during setup, and WebDriver reports
+"invalid session id: session deleted as the browser has closed the connection"
+(#50).
 
 ## Test layers
 

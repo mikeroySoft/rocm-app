@@ -157,7 +157,7 @@ export const config: WebdriverIO.Config = {
     const webviewOptions = WINDOWS
       ? {
           userDataFolder: join(
-            env["LOCALAPPDATA"] ?? join(stateRoot, "localappdata"),
+            env["LOCALAPPDATA"] ?? join(stateRoot, "home", "AppData", "Local"),
             "com.mikeroysoft.rocm-app",
             "EBWebView",
           ),

@@ -485,6 +485,9 @@ jobs:
           npm run test:e2e
 
       - name: Harness failure path
+        # wdio prints UTF-8; Python on Windows defaults to the ANSI code page.
+        env:
+          PYTHONUTF8: "1"
         run: npm run test:e2e:fixture
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

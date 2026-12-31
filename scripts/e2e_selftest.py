@@ -98,8 +98,11 @@ def run_suite(report: Report) -> tuple[int, str]:
     # `tauri build` and friends set CI=1, which the Tauri CLI rejects; nothing
     # here needs it, and inheriting it only creates a confusing failure.
     env.pop("CI", None)
+    # Windows ships npx as a batch file, which CreateProcess only finds by its
+    # full name.
+    npx = "npx.cmd" if os.name == "nt" else "npx"
     completed = subprocess.run(
-        ["npx", "wdio", "run", CONFIG],
+        [npx, "wdio", "run", CONFIG],
         cwd=REPO,
         env=env,
         capture_output=True,

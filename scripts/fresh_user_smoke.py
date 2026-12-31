@@ -78,8 +78,10 @@ MANIFEST_NAME = "isolation.json"
 # Every variable that has to point inside the scratch root, and the
 # subdirectory each one gets. `HOME`/`USERPROFILE` share a directory on
 # purpose -- they are the same concept under two names, and a test that writes
-# through one must see it through the other. Adding a variable here is the
-# only edit needed to isolate it everywhere.
+# through one must see it through the other. `APPDATA`/`LOCALAPPDATA` sit where
+# a real profile has them because Windows known folders are resolved from
+# `USERPROFILE`, not from those variables, and only if the directory exists.
+# Adding a variable here is the only edit needed to isolate it everywhere.
 ENV_LAYOUT = {
     "HOME": "home",
     "USERPROFILE": "home",
@@ -90,8 +92,8 @@ ENV_LAYOUT = {
     "ROCM_CLI_CONFIG_DIR": "cli-config",
     "ROCM_CLI_DATA_DIR": "cli-data",
     "ROCM_CLI_CACHE_DIR": "cli-cache",
-    "APPDATA": "appdata",
-    "LOCALAPPDATA": "localappdata",
+    "APPDATA": "home/AppData/Roaming",
+    "LOCALAPPDATA": "home/AppData/Local",
 }
 
 # Read-and-search cap. Anything larger is a build output or a recording, not
@@ -100,8 +102,11 @@ ENV_LAYOUT = {
 MAX_SCAN_BYTES = 8 << 20
 NUL_SNIFF_BYTES = 8192
 
-DEFAULT_APP = APP_ROOT / "src-tauri" / "target" / "release" / "rocm-app"
-DEFAULT_FIXTURE_CLI = APP_ROOT / "src-tauri" / "target" / "release" / "rocm-fixture-cli"
+# Without the suffix the binary is "not built" on Windows, and the smoke skips
+# with exit 0 instead of launching anything.
+EXE = ".exe" if os.name == "nt" else ""
+DEFAULT_APP = APP_ROOT / "src-tauri" / "target" / "release" / f"rocm-app{EXE}"
+DEFAULT_FIXTURE_CLI = APP_ROOT / "src-tauri" / "target" / "release" / f"rocm-fixture-cli{EXE}"
 
 
 def default_real_cli() -> Path:
@@ -429,7 +434,8 @@ def check_usage(root: Path, allow_unused: bool, report: Report) -> None:
     proved. `--allow-unused` is for callers that only want the leak half --
     a bare `--prepare`/`--verify` pair with no app in between.
     """
-    used = [d for d in env_dirs(root) if non_empty(d)]
+    # Files, not entries: `--prepare` itself puts an empty AppData under home.
+    used = [d for d in env_dirs(root) if any(p.is_file() for p in d.rglob("*"))]
     if used:
         report.ok(f"isolated roots used: {', '.join(d.name for d in used)}")
     elif allow_unused:
