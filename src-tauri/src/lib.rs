@@ -246,6 +246,22 @@ mod tests {
         );
     }
 
+    /// #31: before 0.36, tao covered its Wayland title bar with an overlay that
+    /// swallowed every click on the window buttons until a resize. Only `tauri`
+    /// chooses the tao version, so the lockfile is where a downgrade would show.
+    #[test]
+    fn locked_tao_has_the_wayland_titlebar_fix() {
+        let version = include_str!("../Cargo.lock")
+            .lines()
+            .skip_while(|line| *line != "name = \"tao\"")
+            .nth(1)
+            .and_then(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+            .expect("tao is locked");
+        let mut parts = version.split('.').map(|part| part.parse::<u32>().unwrap());
+        let release = (parts.next().unwrap(), parts.next().unwrap());
+        assert!(release >= (0, 36), "tao {version} predates the fix");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn forced_x11_wins_inside_a_wayland_session() {
