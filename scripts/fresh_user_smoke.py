@@ -43,6 +43,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -56,6 +57,11 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+try:
+    import winreg
+except ImportError:  # not Windows: the login item is a file under the isolated HOME
+    winreg = None
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 
@@ -1024,6 +1030,7 @@ def self_test() -> int:
         report_crash_case(report, failures)
         report_env_case(tmp / "envcase", report, failures)
         report_known_folder_case(tmp / "knownfolders", report, failures)
+        report_login_item_case(tmp / "loginitem", report, failures)
         report_state_case(report, failures)
 
     if failures:
@@ -1135,6 +1142,81 @@ def report_known_folder_case(root: Path, report: Report, failures: list[str]) ->
         report.fail(f"known folders: {'; '.join(wrong)}")
     else:
         report.ok("known folders: AppData exists under the isolated USERPROFILE")
+
+
+class FakeRegistry:
+    """The few `winreg` calls the login item needs, over a dict.
+
+    Values are `(value, type)` keyed by subkey, the shape `QueryValueEx`
+    returns. The self-test must never touch the real registry.
+    """
+
+    HKEY_CURRENT_USER = KEY_SET_VALUE = 0
+    REG_SZ, REG_BINARY = 1, 3
+
+    def __init__(self, values: dict[str, tuple[object, int]]) -> None:
+        self.values = dict(values)
+
+    @contextlib.contextmanager
+    def OpenKey(self, _hive, subkey, _reserved=0, _access=0):
+        yield subkey
+
+    def QueryValueEx(self, key, _name):
+        if key not in self.values:
+            raise FileNotFoundError(key)
+        return self.values[key]
+
+    def SetValueEx(self, key, _name, _reserved, kind, value):
+        self.values[key] = (value, kind)
+
+    def DeleteValue(self, key, _name):
+        del self.values[key]
+
+
+def report_login_item_case(root: Path, report: Report, failures: list[str]) -> None:
+    """The real Windows login item must survive a release build's launch.
+
+    `HKCU` does not follow `USERPROFILE`, and a release build turns autostart
+    on, so the app under test registers its scratch copy for the real user.
+    """
+    global winreg
+    run = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    approved = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+    installed = (r"C:\Apps\rocm-app.exe --hidden", FakeRegistry.REG_SZ)
+    scratch = {
+        run: (r"C:\scratch\rocm-app.exe --hidden", FakeRegistry.REG_SZ),
+        approved: (b"\x02" + bytes(11), FakeRegistry.REG_BINARY),
+    }
+    cases = {
+        "never registered": ({}, scratch),
+        "enabled": ({run: installed, approved: scratch[approved]}, {}),
+        "disabled in Task Manager": (
+            {run: installed, approved: (b"\x03" + bytes(range(11)), FakeRegistry.REG_BINARY)},
+            scratch,
+        ),
+    }
+    wrong = []
+    real = winreg
+    try:
+        for label, (before, after_launch) in cases.items():
+            winreg = FakeRegistry(before)
+            prepare(root, Report(), [])
+            winreg.values = dict(after_launch)
+            verify(root, [], True, Report())
+            if winreg.values != before:
+                wrong.append(f"{label}: left {winreg.values}")
+            # A second verify, after the user changed the setting themselves.
+            winreg.values = {run: installed}
+            verify(root, [], True, Report())
+            if winreg.values != {run: installed}:
+                wrong.append(f"{label}: a later verify undid the user's change")
+    finally:
+        winreg = real
+    if wrong:
+        failures.append("login item")
+        report.fail(f"login item: {'; '.join(wrong)}")
+    else:
+        report.ok("login item: registry values restored, original absence included")
 
 
 # --------------------------------------------------------------------------
