@@ -11,8 +11,8 @@ This document is the text companion to the [interactive GitHub Pages view](index
 ## Status
 
 Implemented end to end: the versioned `rocm app-snapshot` consumer with golden
-and live producer/consumer checks; native Windows/Linux classification with a
-fail-closed WSL result; the Tauri-free `rocm-app-core` domain crate;
+fixture checks; native Windows/Linux classification with a fail-closed WSL
+result; the Tauri-free `rocm-app-core` domain crate;
 `RocmController::snapshot` / `plan` / `execute` behind typed Tauri commands;
 production adapters for the bundled CLI, catalog resolution, atomic storage,
 clock, notifications, and diagnostics; the React renderer for onboarding, the
@@ -196,9 +196,6 @@ rocm-app/
 
 ## Contract proof
 
-The producer lives in rocm-cli's binary crate, so the JSON wire format is the boundary. Drift is checked in two complementary ways:
-
-1. Producer-generated golden fixtures cover supported verdicts, WSL, stale/offline state, malformed payloads, and a future schema.
-2. `contract_producer_consumer.rs` runs a repository-built `rocm` executable against isolated state roots and decodes its current output.
+The producer lives in rocm-cli's binary crate, so the JSON wire format is the boundary. Producer-generated golden fixtures cover supported verdicts, WSL, stale/offline state, malformed payloads, and a future schema. CI runs no live producer: `app-snapshot` has not landed on rocm-cli `main`, so producer drift is not detected here.
 
 See [`testing.md`](testing.md) for the exact gates and fixture-generation command.
