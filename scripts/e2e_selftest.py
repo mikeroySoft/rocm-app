@@ -98,8 +98,9 @@ def run_suite(report: Report) -> tuple[int, str]:
     # `tauri build` and friends set CI=1, which the Tauri CLI rejects; nothing
     # here needs it, and inheriting it only creates a confusing failure.
     env.pop("CI", None)
+    npx = "npx.cmd" if os.name == "nt" else "npx"
     completed = subprocess.run(
-        ["npx", "wdio", "run", CONFIG],
+        [npx, "wdio", "run", CONFIG],
         cwd=REPO,
         env=env,
         capture_output=True,
@@ -200,6 +201,12 @@ def main() -> int:
     report = Report()
     if args.self_test:
         return self_test(report)
+    if os.name == "nt" and os.environ.get("ROCM_E2E_DISPOSABLE_WINDOWS") != "1":
+        report.fail(
+            "Windows e2e can change the account's login item; set "
+            "ROCM_E2E_DISPOSABLE_WINDOWS=1 only in a disposable Windows account"
+        )
+        return report.finish()
 
     root = REPO / "test-results" / "e2e" / RUN_ID
     shutil.rmtree(root, ignore_errors=True)

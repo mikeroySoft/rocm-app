@@ -870,8 +870,8 @@ mod tests {
             AdapterError::Cancelled,
         ] {
             let op = error.to_operation_error();
-            assert!(!op.code.is_empty());
-            assert!(!op.message.is_empty());
+            assert_ne!(op.code, "");
+            assert_ne!(op.message, "");
             assert!(op.detail.is_some_and(|d| !d.is_empty()));
         }
     }

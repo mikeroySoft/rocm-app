@@ -169,8 +169,8 @@ fn contract_live_producer_output_decodes_in_the_app() {
 
     assert_eq!(snapshot.schema_version, contract::SUPPORTED_SCHEMA_VERSION);
     assert_eq!(snapshot.producer.name, "rocm-cli");
-    assert!(!snapshot.producer.version.is_empty());
-    assert!(!snapshot.producer.build.is_empty());
+    assert_ne!(snapshot.producer.version, "");
+    assert_ne!(snapshot.producer.build, "");
     assert!(snapshot.observed_at_unix_ms > 0);
 }
 

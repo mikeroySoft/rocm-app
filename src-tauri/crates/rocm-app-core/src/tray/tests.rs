@@ -424,7 +424,7 @@ fn tray_quick_status_hands_off_instead_of_running_a_change() {
         .action
         .expect("a machine needing setup has somewhere to go");
     assert_eq!(action.opens, FullSurface::Onboarding);
-    assert!(!action.label.is_empty());
+    assert_ne!(action.label, "");
 
     // A runtime problem hands off to the versions screen, not to onboarding.
     let mut snapshot = snapshot_named("attention");

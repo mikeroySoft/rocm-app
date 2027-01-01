@@ -231,8 +231,8 @@ fn health_setup_required_points_at_setup() {
 fn health_first_viewport_answers_the_five_questions() {
     let o = view("healthy");
     assert_eq!(o.verdict_label, "Ready");
-    assert!(!o.summary.trim().is_empty());
-    assert!(!o.next_step.label.trim().is_empty());
+    assert_ne!(o.summary.trim(), "");
+    assert_ne!(o.next_step.label.trim(), "");
 
     let keys: Vec<&str> = o.headline_facts.iter().map(|f| f.key.as_str()).collect();
     assert_eq!(keys, ["gpu", "system", "rocm"]);
@@ -246,7 +246,7 @@ fn health_first_viewport_answers_the_five_questions() {
             .map(|f| f.value.as_str()),
         Some("7.14.0")
     );
-    assert!(!o.freshness.label.trim().is_empty());
+    assert_ne!(o.freshness.label.trim(), "");
 }
 
 #[test]
@@ -459,7 +459,7 @@ fn health_driver_row_carries_no_control() {
         .iter()
         .find(|r| r.kind == ComponentKind::Driver)
         .expect("driver row");
-    assert!(!row.value.trim().is_empty());
+    assert_ne!(row.value.trim(), "");
 }
 
 // ---------------------------------------------------------------------------
