@@ -51,8 +51,7 @@ def _cli_root() -> Path:
 
     A sibling directory on a developer machine, but CI clones it *inside* the
     workspace, and the first Windows run failed four checks on a path that
-    simply was not there. `ROCM_CLI_REPO` is the same variable the live contract
-    harness already uses, so one setting covers both.
+    simply was not there. `ROCM_CLI_REPO` names it explicitly.
     """
     explicit = os.environ.get("ROCM_CLI_REPO")
     if explicit:

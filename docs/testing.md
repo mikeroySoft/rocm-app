@@ -102,10 +102,11 @@ level keys are a frozen wire contract that additions would break.
 
 The producer lives in rocm-cli's `rocm` _binary_ crate, which cannot be linked
 as a library, and this app pins rocm-cli to a published revision. So the wire
-format — not a shared Rust type — is the contract, and drift is caught two ways:
+format — not a shared Rust type — is the contract.
 
 **Golden fixtures** in `fixtures/contract/` are generated from the real producer,
-never hand-written. Regenerate them from the rocm-cli checkout:
+never hand-written. Regenerate them from a rocm-cli checkout that carries the
+producer:
 
 ```bash
 ROCM_APP_GOLDEN_DIR=../rocm-app/fixtures/contract \
@@ -120,18 +121,16 @@ ROCM_APP_GOLDEN_DIR=../rocm-app/fixtures/contract \
 | `invalid-payload`                                                    | right version, incomplete body              |
 | `invalid-malformed`                                                  | not JSON — the CLI printed an error instead |
 
-**A live harness** (`tests/contract_producer_consumer.rs`) runs the
-repository-built `rocm` binary against three empty state roots and decodes its
-real output. Goldens prove the decoder handles what the producer _once_ emitted;
-this proves it handles what the producer emits _now_. The isolation is itself
-asserted — a run that reached the developer's real `~/.rocm` would list runtimes,
-and every other assertion in that file would be measuring the wrong machine.
+**CI runs no live producer.** Goldens prove the decoder handles what the
+producer _once_ emitted, not what it emits _now_. `app-snapshot` has not landed
+on rocm-cli `main`, so there is no producer for CI to run and drift is not
+detected here.
 
 Two rules the contract enforces and the tests pin:
 
 - **Driver data is read-only.** `driver` has exactly `installed`, `latestKnown`,
-  and `supportLinks`; no `EligibleAction` targets a driver. Asserted on the type,
-  on every fixture, and on live producer output.
+  and `supportLinks`; no `EligibleAction` targets a driver. Asserted on the type
+  and on every fixture.
 - **An unsupported host is offered nothing.** The producer omits actions, and
   `AppSnapshot::offerable_actions` re-checks. A consumer that trusted the
   producer's list alone would ship an Install button to WSL the day a producer

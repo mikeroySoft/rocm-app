@@ -126,13 +126,9 @@ jobs:
           python3 scripts/stage_cli.py --check
 
       - name: Rust tests and lints (whole app workspace)
-        # The app crate compiles only now that its sidecars exist, and the live
-        # cross-repo harness needs the checkout this job already made. Both are
-        # why the full suite runs here rather than in the fast job.
+        # The app crate compiles only now that its sidecars exist, which is why
+        # the full suite runs here rather than in the fast job.
         working-directory: src-tauri
-        env:
-          ROCM_CLI_REPO: ${{ github.workspace }}/rocm-cli
-          ROCM_CLI_BIN: ${{ github.workspace }}/rocm-cli/target/release/rocm
         run: |
           cargo test --all-targets
           cargo clippy --all-targets -- -D warnings
