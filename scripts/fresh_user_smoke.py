@@ -46,6 +46,7 @@ import argparse
 import ast
 import contextlib
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -93,11 +94,6 @@ LOGIN_ITEM_KEYS = (
 )
 # What the plugin writes to the second one; the first gets the app's own path.
 LOGIN_ITEM_ENABLED = (b"\x02" + bytes(11), 3)  # 3 is REG_BINARY
-# The real values while a run is out, kept with the user's own files: the scratch
-# root gets deleted, and what it holds must not decide what the registry gets.
-LOGIN_ITEM_STORE = Path(
-    os.path.expanduser("~"), "AppData", "Local", "rocm-app-e2e", "login-item.txt"
-)
 
 # Every variable that has to point inside the scratch root, and the
 # subdirectory each one gets. `HOME`/`USERPROFILE` share a directory on
@@ -306,6 +302,19 @@ def plant_sentinel(directory: Path) -> dict[str, object]:
 # --------------------------------------------------------------------------
 
 
+def user_profile() -> Path:
+    return Path(os.path.expanduser("~"))
+
+
+def login_item_store() -> Path:
+    """Where the real values are while a run is out.
+
+    With the user's own files: the scratch root gets deleted, and what it holds
+    must not decide what the registry gets.
+    """
+    return user_profile() / "AppData" / "Local" / "rocm-app-e2e" / "login-item.txt"
+
+
 def read_login_item(subkey: str) -> tuple[object, int] | None:
     """The registry value and its type, or None when it does not exist."""
     try:
@@ -322,7 +331,7 @@ def read_login_record() -> dict | None:
     root again cannot undo a choice the user has made since.
     """
     try:
-        text = LOGIN_ITEM_STORE.read_text(encoding="utf-8")
+        text = login_item_store().read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     try:
@@ -332,22 +341,24 @@ def read_login_record() -> dict | None:
             return record
     except (KeyError, SyntaxError, TypeError, ValueError):
         pass
-    raise HarnessError(f"{LOGIN_ITEM_STORE} is not a login item record")
+    raise HarnessError(f"{login_item_store()} is not a login item record")
 
 
 def write_login_record(record: dict) -> None:
-    LOGIN_ITEM_STORE.parent.mkdir(parents=True, exist_ok=True)
+    store = login_item_store()
+    store.parent.mkdir(parents=True, exist_ok=True)
     # Replaced whole: this is the only copy of the user's values.
-    partial = LOGIN_ITEM_STORE.with_suffix(".partial")
+    partial = store.with_suffix(".partial")
     # A Python literal, because one of the two values is bytes.
     partial.write_text(repr(record), encoding="utf-8")
-    os.replace(partial, LOGIN_ITEM_STORE)
+    os.replace(partial, store)
 
 
 def require_trusted_store(base: Path) -> None:
-    """Under an isolated `USERPROFILE` the store is a file the app could write."""
-    if base in LOGIN_ITEM_STORE.resolve().parents:
-        raise HarnessError(f"{LOGIN_ITEM_STORE} is inside the root; run this outside isolation")
+    """A store inside the scratch root is a file the app under test could write."""
+    store = login_item_store()
+    if base in store.resolve().parents:
+        raise HarnessError(f"{store} is inside the root; prepare another directory")
 
 
 def record_login_item(base: Path, report: Report) -> str | None:
@@ -387,7 +398,7 @@ def require_own_changes(record: dict, unfinished: bool) -> None:
     if not own or approval not in (record["values"][LOGIN_ITEM_KEYS[1]], LOGIN_ITEM_ENABLED):
         raise HarnessError(
             f"the login item changed since the run under {record['root']}. Its earlier "
-            f"values stay in {LOGIN_ITEM_STORE}; delete that file to keep the current ones"
+            f"values stay in {login_item_store()}; delete that file to keep the current ones"
         )
 
 
@@ -425,12 +436,12 @@ def check_login_item(base: Path, run: object, report: Report) -> None:
         require_trusted_store(base)
         record = read_login_record()
         if record is None or (record["root"], record["run"]) != (str(base), run):
-            report.fail(f"login item not checked: {LOGIN_ITEM_STORE} has no record of this run")
+            report.fail(f"login item not checked: {login_item_store()} has no record of this run")
         elif record["values"] is not None:
             restore_login_item(record, report)
             report.ok("login item is what it was before the run")
     except (HarnessError, OSError) as error:
-        report.fail(f"login item not restored from {LOGIN_ITEM_STORE}: {error}")
+        report.fail(f"login item not restored: {error}")
 
 
 # --------------------------------------------------------------------------
@@ -1144,9 +1155,9 @@ def self_test() -> int:
 
     with (
         tempfile.TemporaryDirectory(prefix="rocm-fresh-user-selftest-", dir=_tmp_base()) as name,
-        synthetic_login_item(Path(name) / "login-item.txt"),
+        synthetic_login_item(Path(name) / "profile") as live,
     ):
-        tmp = Path(name)
+        tmp = Path(name).resolve()
 
         root, _sentinels, artifacts = prepared(tmp, "clean")
         expect("clean run", root, [artifacts], True)
@@ -1202,9 +1213,13 @@ def self_test() -> int:
         report_crash_case(report, failures)
         report_env_case(tmp / "envcase", report, failures)
         report_known_folder_case(tmp / "knownfolders", report, failures)
-        report_login_item_case(tmp / "loginitem", report, failures)
+        report_login_item_case(tmp / "loginitem", live, report, failures)
+        report_ownership_case(tmp / "ownership", live, report, failures)
+        report_inherited_profile_case(tmp / "inherited", report, failures)
         report_interrupt_case(report, failures)
         report_state_case(report, failures)
+
+    report_windows_case(report, failures)
 
     if failures:
         report.fail(f"{len(failures)} self-test expectation(s) did not hold")
@@ -1300,6 +1315,7 @@ def report_known_folder_case(root: Path, report: Report, failures: list[str]) ->
     WebDriver session dies with "the browser has closed the connection" (#50).
     """
     prepare(root, Report(), [])
+    verify(root, [], True, Report())  # hands the login item back
     env = isolation_env(root)
     profile = Path(env["USERPROFILE"])
     wrong = [
@@ -1354,24 +1370,33 @@ class FakeRegistry:
 
 
 @contextlib.contextmanager
-def synthetic_login_item(store: Path):
-    """Every prepare/verify inside sees a fake registry, never the real one."""
-    global winreg, LOGIN_ITEM_STORE
-    real = winreg, LOGIN_ITEM_STORE
-    winreg, LOGIN_ITEM_STORE = FakeRegistry(), store
-    try:
-        yield
-    finally:
-        winreg, LOGIN_ITEM_STORE = real
+def synthetic_login_item(profile: Path):
+    """Every prepare/verify inside sees a fake registry, never the real one.
+
+    Yields the live processes, pid to start time. Dropping this process from it
+    makes whatever it prepared the work of a run that has since been killed.
+    """
+    live = {os.getpid(): 1}
+    with mock.patch.dict(
+        globals(),
+        winreg=FakeRegistry(),
+        msvcrt=mock.Mock(),
+        user_profile=lambda: profile,
+        process_start=live.get,
+        RELEASE_SECONDS=0,
+    ):
+        yield live
 
 
-def report_login_item_case(root: Path, report: Report, failures: list[str]) -> None:
+def report_login_item_case(
+    root: Path, live: dict[int, int], report: Report, failures: list[str]
+) -> None:
     """The real Windows login item must survive a release build's launch.
 
     `HKCU` does not follow `USERPROFILE`, and a release build turns autostart
     on, so the app under test registers its scratch copy for the real user.
     """
-    global LOGIN_ITEM_STORE
+    store = login_item_store()
     run = r"Software\Microsoft\Windows\CurrentVersion\Run"
     approved = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
     installed = (r"C:\Apps\rocm-app.exe --hidden", FakeRegistry.REG_SZ)
@@ -1395,7 +1420,9 @@ def report_login_item_case(root: Path, report: Report, failures: list[str]) -> N
 
     def launch(before: dict, after_launch: dict) -> None:
         winreg.values = dict(before)
+        live[os.getpid()] = 1
         prepare(root, Report(), [])
+        live.clear()
         winreg.values = dict(after_launch)
 
     def expect(label: str, target: Path, want: dict, passes: bool = True) -> None:
@@ -1445,13 +1472,12 @@ def report_login_item_case(root: Path, report: Report, failures: list[str]) -> N
     # `--verify` run inside the isolation environment finds its store in the
     # scratch root, where the app under test could have written anything.
     launch(original, scratch)
-    trusted = LOGIN_ITEM_STORE
-    forged = ast.literal_eval(trusted.read_text(encoding="utf-8"))
+    forged = ast.literal_eval(store.read_text(encoding="utf-8"))
     forged["values"][run] = planted[run]
-    LOGIN_ITEM_STORE = root / "home" / "login-item.txt"
-    LOGIN_ITEM_STORE.write_text(repr(forged), encoding="utf-8")
-    expect("store inside the scratch root", root, scratch, passes=False)
-    LOGIN_ITEM_STORE = trusted
+    with mock.patch.dict(globals(), user_profile=lambda: root / "home"):
+        login_item_store().parent.mkdir(parents=True)
+        login_item_store().write_text(repr(forged), encoding="utf-8")
+        expect("store inside the scratch root", root, scratch, passes=False)
     expect("store outside it again", root, original)
 
     # What the user did after an unfinished run is not that run's to undo.
@@ -1459,13 +1485,14 @@ def report_login_item_case(root: Path, report: Report, failures: list[str]) -> N
     disabled = {**scratch, approved: (b"\x03" + bytes(range(11)), FakeRegistry.REG_BINARY)}
     for label, chosen in (("moved", moved), ("removed", {}), ("disabled", disabled)):
         launch(original, chosen)
-        kept = LOGIN_ITEM_STORE.read_text(encoding="utf-8")
+        kept = store.read_text(encoding="utf-8")
+        live[os.getpid()] = 1
         try:
             prepare(root, Report(), [])
             wrong.append(f"login item {label} after an unfinished run: prepare went ahead")
         except HarnessError:
             pass
-        if winreg.values != chosen or LOGIN_ITEM_STORE.read_text(encoding="utf-8") != kept:
+        if winreg.values != chosen or store.read_text(encoding="utf-8") != kept:
             wrong.append(f"login item {label} after an unfinished run: left {winreg.values}")
         if chosen:
             expect(f"login item {label}, then verified", root, chosen, passes=False)
@@ -1473,12 +1500,12 @@ def report_login_item_case(root: Path, report: Report, failures: list[str]) -> N
         expect(f"login item {label}, then back to the run's", root, original)
 
     launch(original, scratch)
-    record = LOGIN_ITEM_STORE.read_text(encoding="utf-8")
+    record = store.read_text(encoding="utf-8")
     edited = ast.literal_eval(record)
     edited["values"][r"Software\Other"] = installed
-    LOGIN_ITEM_STORE.write_text(repr(edited), encoding="utf-8")
+    store.write_text(repr(edited), encoding="utf-8")
     expect("record names another key", root, scratch, passes=False)
-    LOGIN_ITEM_STORE.write_text(record, encoding="utf-8")
+    store.write_text(record, encoding="utf-8")
     expect("record intact again", root, original)
 
     if wrong:
@@ -1486,6 +1513,171 @@ def report_login_item_case(root: Path, report: Report, failures: list[str]) -> N
         report.fail(f"login item: {'; '.join(wrong)}")
     else:
         report.ok("login item: registry values restored, original absence included")
+
+
+def report_ownership_case(
+    tmp: Path, live: dict[int, int], report: Report, failures: list[str]
+) -> None:
+    """One run owns the login item until it and its app are gone.
+
+    Until then a second run would take the scratch copy for the user's own item,
+    or put the real one back under an app that registers itself again.
+    """
+    first, second = (tmp / "first").resolve(), (tmp / "second").resolve()
+    run = LOGIN_ITEM_KEYS[0]
+    original = {run: (r"C:\Apps\rocm-app.exe --hidden", FakeRegistry.REG_SZ)}
+    scratch = {
+        run: (f"{first / 'bin' / 'rocm-app.exe'} --hidden", FakeRegistry.REG_SZ),
+        LOGIN_ITEM_KEYS[1]: LOGIN_ITEM_ENABLED,
+    }
+    wrong = []
+
+    def refused(label: str, attempt) -> None:
+        before = dict(winreg.values), login_item_store().read_bytes()
+        result = Report()
+        try:
+            attempt(result)
+        except HarnessError as error:
+            result.fail(str(error))
+        if not result.failures:
+            wrong.append(f"{label}: went ahead")
+        if (winreg.values, login_item_store().read_bytes()) != before:
+            wrong.append(f"{label}: changed the record or left {winreg.values}")
+
+    def settled(label: str, root: Path) -> None:
+        result = Report()
+        verify(root, [], True, result)
+        if result.failures or winreg.values != original:
+            wrong.append(f"{label}: {result.failures}, left {winreg.values}")
+
+    live[os.getpid()] = 1
+    winreg.values = dict(original)
+    prepare(first, Report(), [])
+    # The app has not registered itself yet, so the values give nothing away.
+    refused("second run before the app starts", lambda out: prepare(second, out, []))
+    winreg.values = dict(scratch)
+    refused("second run", lambda out: prepare(second, out, []))
+    with mock.patch.object(os, "getpid", return_value=0):
+        refused("verify by another process", lambda out: verify(first, [], True, out))
+
+    # A program that is running cannot be opened for writing, nor can a directory.
+    app = first / "bin" / "rocm-app.exe"
+    app.mkdir(parents=True)
+    refused("verify before the app is gone", lambda out: verify(first, [], True, out))
+    live.clear()
+    live[os.getpid()] = 2  # the same pid, used again by a later process
+    refused("killed run whose app lives on", lambda out: prepare(second, out, []))
+    app.rmdir()
+    msvcrt.locking.side_effect = OSError
+    refused("two runs in the same instant", lambda out: prepare(second, out, []))
+    msvcrt.locking.side_effect = None
+    try:
+        prepare(second, Report(), [])
+        settled("killed run recovered", second)
+    except HarnessError as error:
+        wrong.append(f"killed run not recovered: {error}")
+
+    if wrong:
+        failures.append("login item ownership")
+        report.fail(f"login item ownership: {'; '.join(wrong)}")
+    else:
+        report.ok("login item ownership: held until the run and its app are gone")
+
+
+def report_inherited_profile_case(tmp: Path, report: Report, failures: list[str]) -> None:
+    """`USERPROFILE` left over from another scratch root must not pick the store.
+
+    The app under test can write there, so a record found there could put any
+    command into the user's startup values.
+    """
+    login_item_store().unlink(missing_ok=True)
+    other, root = (tmp / "a").resolve(), (tmp / "b").resolve()
+    run = LOGIN_ITEM_KEYS[0]
+    # What an unfinished run under the other root registered.
+    original = {run: (f"{other / 'bin' / 'rocm-app.exe'} --hidden", FakeRegistry.REG_SZ)}
+    winreg.values = dict(original)
+    planted = other / "home" / "AppData" / "Local" / "rocm-app-e2e" / "login-item.txt"
+    planted.parent.mkdir(parents=True)
+    wrong = []
+
+    def plant(base: Path, run_id: object) -> str:
+        values = {run: (r"C:\planted.exe", FakeRegistry.REG_SZ), LOGIN_ITEM_KEYS[1]: None}
+        text = repr({"root": str(base), "run": run_id, "owner": (0, 0), "values": values})
+        planted.write_text(text, encoding="utf-8")
+        return text
+
+    def check(label: str, text: str) -> None:
+        if winreg.values != original:
+            wrong.append(f"{label} left {winreg.values}")
+        if planted.read_text(encoding="utf-8") != text:
+            wrong.append(f"{label} used the record in the other root")
+
+    # Loaded again, because the path could as well be worked out at import time.
+    spec = importlib.util.spec_from_file_location("inherited_smoke", __file__)
+    inner = importlib.util.module_from_spec(spec)
+    with (
+        mock.patch.dict(os.environ, isolation_env(other)),
+        mock.patch.dict(sys.modules, {spec.name: inner}),
+    ):
+        spec.loader.exec_module(inner)
+        for name in ("winreg", "msvcrt", "user_profile", "process_start", "RELEASE_SECONDS"):
+            setattr(inner, name, globals()[name])
+        text = plant(other, "a")
+        manifest = inner.prepare(root, inner.Report(), [])
+        check("--prepare", text)
+        winreg.values = {run: (f"{root / 'bin' / 'rocm-app.exe'} --hidden", FakeRegistry.REG_SZ)}
+        text = plant(root, manifest["loginItemRun"])
+        inner.verify(root, [], True, inner.Report())
+        check("--verify", text)
+
+    if wrong:
+        failures.append("inherited USERPROFILE")
+        report.fail(f"inherited USERPROFILE: {'; '.join(wrong)}")
+    else:
+        report.ok("inherited USERPROFILE: another scratch root's record is never used")
+
+
+def report_windows_case(report: Report, failures: list[str]) -> None:
+    """The questions put to Windows itself, which every other case answers for it."""
+    if os.name != "nt":
+        report.note("account profile, process and lock checks need Windows")
+        return
+    wrong = []
+    profile = user_profile()
+    with tempfile.TemporaryDirectory(prefix="rocm-windows-case-", dir=_tmp_base()) as name:
+        root = Path(name)
+        with mock.patch.dict(os.environ, isolation_env(root)):
+            if user_profile() != profile or not profile.is_dir():
+                wrong.append(f"the account's profile followed USERPROFILE to {user_profile()}")
+        program = root / "bin" / "rocm-app.exe"
+        program.parent.mkdir()
+        shutil.copy2(Path(os.environ["SystemRoot"], "System32", "ping.exe"), program)
+        if app_running(root):
+            wrong.append("a program that never ran counts as running")
+        proc = subprocess.Popen([program, "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL)
+        try:
+            started = process_start(proc.pid)
+            if not started or process_start(proc.pid) != started or not app_running(root):
+                wrong.append(f"a running program was not recognised (started {started})")
+        finally:
+            proc.kill()
+            proc.wait()
+        if process_start(proc.pid) is not None or not wait_for(lambda: not app_running(root)):
+            wrong.append("a killed program still counts as running")
+        with (
+            mock.patch.dict(globals(), user_profile=lambda: root, RELEASE_SECONDS=0),
+            login_item_lock(),
+        ):
+            try:
+                with login_item_lock():
+                    wrong.append("two holders of the login item lock")
+            except HarnessError:
+                pass
+    if wrong:
+        failures.append("Windows calls")
+        report.fail(f"Windows calls: {'; '.join(wrong)}")
+    else:
+        report.ok("Windows calls: account profile, process, running program and lock")
 
 
 def report_interrupt_case(report: Report, failures: list[str]) -> None:
