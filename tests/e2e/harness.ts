@@ -47,6 +47,8 @@ import { platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { SevereServiceError } from "webdriverio";
+
 import { SCENARIOS, SPEC_SCENARIOS, type Scenario } from "./scenarios";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -103,15 +105,29 @@ function python(): string {
   return process.env["ROCM_E2E_PYTHON"] ?? (WINDOWS ? "python" : "python3");
 }
 
-/** Ask `fresh_user_smoke.py` for the isolated roots and plant the sentinels. */
+/**
+ * Ask `fresh_user_smoke.py` for the isolated roots and plant the sentinels.
+ *
+ * This process owns the run until `verifyIsolation`: on Windows that keeps a
+ * second run off the real login item.
+ */
 export function prepareIsolation(stateRoot: string): Record<string, string> {
   const result = spawnSync(
     python(),
-    [join(REPO, "scripts", "fresh_user_smoke.py"), "--prepare", stateRoot],
+    [
+      join(REPO, "scripts", "fresh_user_smoke.py"),
+      "--prepare",
+      stateRoot,
+      "--owner",
+      String(process.pid),
+    ],
     { cwd: REPO, encoding: "utf8" },
   );
   if (result.status !== 0) {
-    throw new Error(`fresh_user_smoke.py --prepare failed:\n${result.stderr}${result.stdout}`);
+    // WebdriverIO logs any other error from `onPrepare` and runs the specs.
+    throw new SevereServiceError(
+      `fresh_user_smoke.py --prepare failed:\n${result.stderr}${result.stdout}`,
+    );
   }
   const manifest = JSON.parse(result.stdout) as { env: Record<string, string> };
   return manifest.env;
@@ -127,6 +143,8 @@ export function verifyIsolation(stateRoot: string, scan: readonly string[]): str
     join(REPO, "scripts", "fresh_user_smoke.py"),
     "--verify",
     stateRoot,
+    "--owner",
+    String(process.pid),
     "--allow-unused",
   ];
   for (const dir of scan) {

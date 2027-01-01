@@ -421,6 +421,11 @@ jobs:
           env -u CI npx tauri build --no-bundle
           cargo build --release --manifest-path src-tauri/Cargo.toml -p rocm-fixture-cli
 
+      - name: Fresh-user harness self-test
+        # The checks that ask Windows itself (account profile, process, lock)
+        # run only here.
+        run: python scripts/fresh_user_smoke.py --self-test
+
       - name: Fresh-user isolation smoke
         # Runs BEFORE the WebDriver scenarios on this platform, deliberately:
         # it launches the bare app under the isolated roots and reports the

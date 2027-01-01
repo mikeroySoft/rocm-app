@@ -34,8 +34,8 @@ Usage:
     python3 scripts/fresh_user_smoke.py                      # full smoke
     python3 scripts/fresh_user_smoke.py --real-gpu-read-only # real CLI + GPU, state untouched
     python3 scripts/fresh_user_smoke.py --emit-env /tmp/iso
-    python3 scripts/fresh_user_smoke.py --prepare /tmp/iso
-    python3 scripts/fresh_user_smoke.py --verify /tmp/iso --scan test-results/e2e
+    python3 scripts/fresh_user_smoke.py --prepare /tmp/iso --owner $$
+    python3 scripts/fresh_user_smoke.py --verify /tmp/iso --owner $$ --scan test-results/e2e
     python3 scripts/fresh_user_smoke.py --verify /tmp/iso --allow-unused
     python3 scripts/fresh_user_smoke.py --self-test
 """
@@ -45,8 +45,10 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import ctypes
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -57,14 +59,16 @@ import subprocess
 import sys
 import tempfile
 import time
+from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
 from unittest import mock
 
 try:
+    import msvcrt
     import winreg
 except ImportError:  # not Windows: the login item is a file under the isolated HOME
-    winreg = None
+    msvcrt = winreg = None
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 
@@ -94,6 +98,8 @@ LOGIN_ITEM_KEYS = (
 )
 # What the plugin writes to the second one; the first gets the app's own path.
 LOGIN_ITEM_ENABLED = (b"\x02" + bytes(11), 3)  # 3 is REG_BINARY
+# How long another run's lock, or an app that is closing, gets to let go.
+RELEASE_SECONDS = 10.0
 
 # Every variable that has to point inside the scratch root, and the
 # subdirectory each one gets. `HOME`/`USERPROFILE` share a directory on
@@ -303,7 +309,81 @@ def plant_sentinel(directory: Path) -> dict[str, object]:
 
 
 def user_profile() -> Path:
-    return Path(os.path.expanduser("~"))
+    """The logged-on user's profile directory, asked of the account.
+
+    `USERPROFILE` may be left over from another scratch root, where the app
+    under test can write.
+    """
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    userenv = ctypes.WinDLL("userenv", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    token = wintypes.HANDLE()
+    token_query = 0x0008
+    if not advapi32.OpenProcessToken(
+        wintypes.HANDLE(kernel32.GetCurrentProcess()), token_query, ctypes.byref(token)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        size = wintypes.DWORD(32768)
+        path = ctypes.create_unicode_buffer(size.value)
+        if not userenv.GetUserProfileDirectoryW(token, path, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return Path(path.value)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def process_start(pid: int) -> int | None:
+    """When a process started, or None once it has exited.
+
+    Windows reuses pids, so only the two together name one process.
+    """
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    query_limited_information, invalid_parameter, still_active = 0x1000, 87, 259
+    handle = kernel32.OpenProcess(query_limited_information, False, wintypes.DWORD(pid))
+    if not handle:
+        if ctypes.get_last_error() == invalid_parameter:  # no such process
+            return None
+        raise ctypes.WinError(ctypes.get_last_error())
+    handle = wintypes.HANDLE(handle)
+    try:
+        code = wintypes.DWORD()
+        created, *others = (wintypes.FILETIME() for _ in range(4))
+        if not kernel32.GetExitCodeProcess(
+            handle, ctypes.byref(code)
+        ) or not kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), *(ctypes.byref(other) for other in others)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if code.value != still_active:
+            return None
+        return created.dwHighDateTime << 32 | created.dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def wait_for(done) -> bool:
+    deadline = time.monotonic() + RELEASE_SECONDS
+    while not done():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def app_running(base: Path) -> bool:
+    """Whether a program staged under `base` may still be running.
+
+    Windows does not open a running program's file for writing.
+    """
+    for program in (base / "bin").glob("*.exe"):
+        try:
+            program.open("r+b").close()
+        except OSError:
+            return True
+    return False
 
 
 def login_item_store() -> Path:
@@ -313,6 +393,28 @@ def login_item_store() -> Path:
     must not decide what the registry gets.
     """
     return user_profile() / "AppData" / "Local" / "rocm-app-e2e" / "login-item.txt"
+
+
+@contextlib.contextmanager
+def login_item_lock():
+    """Keep two invocations from reading or changing the record at once."""
+    path = login_item_store().with_suffix(".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as handle:
+
+        def locked() -> bool:
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return False
+            return True
+
+        if not wait_for(locked):
+            raise HarnessError(f"another run is using the login item ({path} is locked)")
+        try:
+            yield
+        finally:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def read_login_item(subkey: str) -> tuple[object, int] | None:
@@ -337,6 +439,7 @@ def read_login_record() -> dict | None:
     try:
         record = ast.literal_eval(text)
         known = record["values"] is None or set(record["values"]) == set(LOGIN_ITEM_KEYS)
+        _pid, _started = record["owner"]
         if known and record["root"] and record["run"]:
             return record
     except (KeyError, SyntaxError, TypeError, ValueError):
@@ -346,7 +449,6 @@ def read_login_record() -> dict | None:
 
 def write_login_record(record: dict) -> None:
     store = login_item_store()
-    store.parent.mkdir(parents=True, exist_ok=True)
     # Replaced whole: this is the only copy of the user's values.
     partial = store.with_suffix(".partial")
     # A Python literal, because one of the two values is bytes.
@@ -361,22 +463,43 @@ def require_trusted_store(base: Path) -> None:
         raise HarnessError(f"{store} is inside the root; prepare another directory")
 
 
-def record_login_item(base: Path, report: Report) -> str | None:
+def require_released(record: dict, caller: int | None = None) -> None:
+    """Refuse while the run that made `record` may still change the login item.
+
+    Only the run itself, as `caller`, may settle it earlier, and not even then
+    with its app alive: that could register itself again afterwards.
+    """
+    pid, started = record["owner"]
+    if pid != caller and process_start(pid) == started:
+        raise HarnessError(f"the run under {record['root']} is still going (process {pid})")
+    if not wait_for(lambda: not app_running(Path(record["root"]))):
+        raise HarnessError(f"the app under {record['root']} is still running")
+
+
+def record_login_item(base: Path, report: Report, owner: int) -> str | None:
     """Remember the real login item before the app under test can replace it.
 
-    Returns the id that ties the record to this prepared root.
+    Returns the id that ties the record to this prepared root. The record
+    belongs to the process `owner` until it exits or the values are back.
     """
     if winreg is None:
         return None
     require_trusted_store(base)
-    previous = read_login_record()
-    if previous and previous["values"] is not None:
-        # That run was killed, and what is registered now may be its scratch copy.
-        report.note(f"restoring the login item from an unfinished run: {previous['root']}")
-        restore_login_item(previous, report, unfinished=True)
-    run = secrets.token_hex(8)
-    values = {subkey: read_login_item(subkey) for subkey in LOGIN_ITEM_KEYS}
-    write_login_record({"root": str(base), "run": run, "values": values})
+    with login_item_lock():
+        previous = read_login_record()
+        if previous and previous["values"] is not None:
+            require_released(previous)
+            # That run was killed, and what is registered now may be its scratch copy.
+            report.note(f"restoring the login item from an unfinished run: {previous['root']}")
+            restore_login_item(previous, report, unfinished=True)
+        started = process_start(owner)
+        if started is None:
+            raise HarnessError(f"process {owner} is not running, so it cannot own this run")
+        run = secrets.token_hex(8)
+        values = {subkey: read_login_item(subkey) for subkey in LOGIN_ITEM_KEYS}
+        write_login_record(
+            {"root": str(base), "run": run, "owner": (owner, started), "values": values}
+        )
     return run
 
 
@@ -424,7 +547,7 @@ def restore_login_item(record: dict, report: Report, unfinished: bool = False) -
     write_login_record({**record, "values": None})
 
 
-def check_login_item(base: Path, run: object, report: Report) -> None:
+def check_login_item(base: Path, run: object, report: Report, caller: int) -> None:
     """The real login item is back, or the run fails.
 
     `run` comes from the scratch root, so it only selects: the values written
@@ -434,12 +557,16 @@ def check_login_item(base: Path, run: object, report: Report) -> None:
         return
     try:
         require_trusted_store(base)
-        record = read_login_record()
-        if record is None or (record["root"], record["run"]) != (str(base), run):
-            report.fail(f"login item not checked: {login_item_store()} has no record of this run")
-        elif record["values"] is not None:
-            restore_login_item(record, report)
-            report.ok("login item is what it was before the run")
+        with login_item_lock():
+            record = read_login_record()
+            if record is None or (record["root"], record["run"]) != (str(base), run):
+                report.fail(
+                    f"login item not checked: {login_item_store()} has no record of this run"
+                )
+            elif record["values"] is not None:
+                require_released(record, caller)
+                restore_login_item(record, report)
+                report.ok("login item is what it was before the run")
     except (HarnessError, OSError) as error:
         report.fail(f"login item not restored: {error}")
 
@@ -449,8 +576,13 @@ def check_login_item(base: Path, run: object, report: Report) -> None:
 # --------------------------------------------------------------------------
 
 
-def prepare(root: Path, report: Report, user_dirs: list[Path] | None = None) -> dict[str, object]:
-    """Build the pristine root, plant the tripwires, write the manifest."""
+def prepare(root: Path, report: Report, user_dirs: list[Path] | None = None,
+            owner: int | None = None) -> dict[str, object]:
+    """Build the pristine root, plant the tripwires, write the manifest.
+
+    `owner` is the process that lives as long as the run does; this one unless
+    told otherwise.
+    """
     base = root.resolve()
     for directory in env_dirs(base):
         directory.mkdir(parents=True, exist_ok=True)
@@ -478,7 +610,7 @@ def prepare(root: Path, report: Report, user_dirs: list[Path] | None = None) -> 
         "root": str(base),
         "env": isolation_env(base),
         "sentinels": sentinels,
-        "loginItemRun": record_login_item(base, report),
+        "loginItemRun": record_login_item(base, report, owner or os.getpid()),
     }
     (base / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
@@ -619,12 +751,13 @@ def check_usage(root: Path, allow_unused: bool, report: Report) -> None:
         )
 
 
-def verify(root: Path, scans: list[Path], allow_unused: bool, report: Report) -> None:
+def verify(root: Path, scans: list[Path], allow_unused: bool, report: Report,
+           owner: int | None = None) -> None:
     base = root.resolve()
     manifest = load_manifest(base)
     sentinels = list(manifest.get("sentinels", []))
     report.head(f"verify {base}")
-    check_login_item(base, manifest.get("loginItemRun"), report)
+    check_login_item(base, manifest.get("loginItemRun"), report, owner or os.getpid())
     check_sentinels(sentinels, report)
     markers = [str(s["marker"]) for s in sentinels if s.get("marker")]
     scan_for_leaks(
@@ -1059,6 +1192,7 @@ def smoke(args: argparse.Namespace) -> int:
             check_real_gpu(root / "bin" / ("rocm.exe" if os.name == "nt" else "rocm"),
                            env, root, report)
         verify(root, args.scan, args.allow_unused, report)
+        manifest = None  # the login item is settled or reported; the next run may have it
         if real:
             check_state_unchanged(state_before, state_inventory(real_rocm_watch_targets()), report)
     except SmokeSkipped as reason:
@@ -1076,7 +1210,7 @@ def smoke(args: argparse.Namespace) -> int:
         if launched and (app_proc is None or app_proc.poll() is None):
             report.fail("login item not checked: the app may still be running")
         elif manifest is not None:
-            check_login_item(root, manifest["loginItemRun"], report)
+            check_login_item(root, manifest["loginItemRun"], report, os.getpid())
         if args.keep:
             report.note(f"kept scratch root {root}")
         else:
@@ -1276,7 +1410,9 @@ def report_crash_case(report: Report, failures: list[str]) -> None:
     script prints: "exit 139" sends a reader hunting, "killed by SIGSEGV"
     does not.
     """
-    wanted = {-11: "SIGSEGV", 139: "SIGSEGV", -6: "SIGABRT", 134: "SIGABRT", 3: "exit 3"}
+    abort = int(signal.SIGABRT)  # 6, but 22 on Windows
+    wanted = {-11: "SIGSEGV", 139: "SIGSEGV", -abort: "SIGABRT", 128 + abort: "SIGABRT",
+              3: "exit 3"}
     wrong = {code: describe_exit(code) for code, want in wanted.items()
              if want not in describe_exit(code)}
     if wrong:
@@ -1417,10 +1553,11 @@ def report_login_item_case(
         ),
     }
     wrong = []
+    starts = itertools.count(1)
 
     def launch(before: dict, after_launch: dict) -> None:
         winreg.values = dict(before)
-        live[os.getpid()] = 1
+        live[os.getpid()] = next(starts)
         prepare(root, Report(), [])
         live.clear()
         winreg.values = dict(after_launch)
@@ -1486,7 +1623,7 @@ def report_login_item_case(
     for label, chosen in (("moved", moved), ("removed", {}), ("disabled", disabled)):
         launch(original, chosen)
         kept = store.read_text(encoding="utf-8")
-        live[os.getpid()] = 1
+        live[os.getpid()] = next(starts)
         try:
             prepare(root, Report(), [])
             wrong.append(f"login item {label} after an unfinished run: prepare went ahead")
@@ -1751,6 +1888,9 @@ def main() -> int:
                       help="print just the isolation environment for ROOT as JSON")
     mode.add_argument("--self-test", action="store_true",
                       help="exercise these checks against synthetic trees; no app, no display")
+    parser.add_argument("--owner", type=int, metavar="PID",
+                        help="with --prepare and --verify: the process that lives as long as the "
+                             "run does. Windows needs it, to keep other runs off the login item")
     parser.add_argument("--scan", type=Path, action="append", default=[], metavar="DIR",
                         help="also scan DIR for leaked markers; repeatable")
     parser.add_argument("--allow-unused", action="store_true",
@@ -1779,16 +1919,19 @@ def main() -> int:
             sys.stdout.write("\n")
             return 0
         if args.prepare is not None:
+            if winreg is not None and not args.owner:
+                # This process is about to exit, so it cannot stand for the run.
+                raise HarnessError("--prepare needs --owner PID here, e.g. --owner $PID")
             report = Report()
             report.head(f"prepare {args.prepare.resolve()}")
-            manifest = prepare(args.prepare, report)
+            manifest = prepare(args.prepare, report, owner=args.owner)
             report.emit(sys.stderr)
             json.dump(manifest, sys.stdout, indent=2)
             sys.stdout.write("\n")
             return 0
         if args.verify is not None:
             report = Report()
-            verify(args.verify, args.scan, args.allow_unused, report)
+            verify(args.verify, args.scan, args.allow_unused, report, args.owner)
             report.head(
                 f"{len(report.failures)} violation(s)" if report.failures else "isolation held"
             )

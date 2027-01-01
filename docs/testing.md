@@ -82,11 +82,19 @@ The registry cannot be isolated that way: `HKCU` is always the logged-on
 user's, and a release build registers itself to start at login. So
 `fresh_user_smoke.py --prepare` records the login item and `--verify` puts it
 back, including its absence, or fails. The record is
-`%USERPROFILE%\AppData\Local\rocm-app-e2e\login-item.txt`, outside the scratch
-root; both commands refuse to run where that path falls inside it. A run killed
-before `--verify` leaves the test copy registered until the next `--prepare`,
-which restores the recorded login item before recording again; running
-`--verify` on the killed run's root does the same.
+`AppData\Local\rocm-app-e2e\login-item.txt` in the logged-on account's profile,
+wherever `USERPROFILE` points; both commands refuse a scratch root that contains
+it.
+
+One run at a time owns the login item. On Windows `--prepare` needs
+`--owner PID`, a process that lives as long as the run does: the harness passes
+its own, and in PowerShell `--owner $PID` is the shell. Pass the same one to
+`--verify`. Until the values are back, or that process and the app under test
+have both exited, another `--prepare` or `--verify` fails and changes nothing.
+
+A run killed before `--verify` leaves the test copy registered until the next
+`--prepare`, which restores the recorded login item before recording again;
+running `--verify` on the killed run's root does the same.
 
 Neither overwrites a login item that somebody else has changed since the run
 started. They fail and keep the record: delete the file to keep the current
