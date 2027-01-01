@@ -78,8 +78,8 @@ MANIFEST_NAME = "isolation.json"
 # Every variable that has to point inside the scratch root, and the
 # subdirectory each one gets. `HOME`/`USERPROFILE` share a directory on
 # purpose -- they are the same concept under two names, and a test that writes
-# through one must see it through the other. Adding a variable here is the
-# only edit needed to isolate it everywhere.
+# through one must see it through the other. Keep AppData under USERPROFILE
+# as Windows known-folder resolution also looks there.
 ENV_LAYOUT = {
     "HOME": "home",
     "USERPROFILE": "home",
@@ -90,8 +90,8 @@ ENV_LAYOUT = {
     "ROCM_CLI_CONFIG_DIR": "cli-config",
     "ROCM_CLI_DATA_DIR": "cli-data",
     "ROCM_CLI_CACHE_DIR": "cli-cache",
-    "APPDATA": "appdata",
-    "LOCALAPPDATA": "localappdata",
+    "APPDATA": "home/AppData/Roaming",
+    "LOCALAPPDATA": "home/AppData/Local",
 }
 
 # Read-and-search cap. Anything larger is a build output or a recording, not
@@ -100,8 +100,9 @@ ENV_LAYOUT = {
 MAX_SCAN_BYTES = 8 << 20
 NUL_SNIFF_BYTES = 8192
 
-DEFAULT_APP = APP_ROOT / "src-tauri" / "target" / "release" / "rocm-app"
-DEFAULT_FIXTURE_CLI = APP_ROOT / "src-tauri" / "target" / "release" / "rocm-fixture-cli"
+EXE = ".exe" if os.name == "nt" else ""
+DEFAULT_APP = APP_ROOT / "src-tauri" / "target" / "release" / f"rocm-app{EXE}"
+DEFAULT_FIXTURE_CLI = APP_ROOT / "src-tauri" / "target" / "release" / f"rocm-fixture-cli{EXE}"
 
 
 def default_real_cli() -> Path:
@@ -429,7 +430,8 @@ def check_usage(root: Path, allow_unused: bool, report: Report) -> None:
     proved. `--allow-unused` is for callers that only want the leak half --
     a bare `--prepare`/`--verify` pair with no app in between.
     """
-    used = [d for d in env_dirs(root) if non_empty(d)]
+    # The prepared home already contains empty AppData directories.
+    used = [d for d in env_dirs(root) if any(p.is_file() for p in d.rglob("*"))]
     if used:
         report.ok(f"isolated roots used: {', '.join(d.name for d in used)}")
     elif allow_unused:
@@ -1017,6 +1019,7 @@ def self_test() -> int:
 
         report_crash_case(report, failures)
         report_env_case(tmp / "envcase", report, failures)
+        report_known_folder_case(tmp / "knownfolders", report, failures)
         report_state_case(report, failures)
 
     if failures:
@@ -1103,6 +1106,19 @@ def report_env_case(root: Path, report: Report, failures: list[str]) -> None:
         report.ok(f"emit-env covers the isolation set: {len(env)} keys, all absolute under root")
 
 
+def report_known_folder_case(root: Path, report: Report, failures: list[str]) -> None:
+    """The prepared profile must contain both Windows AppData known folders."""
+    env = prepare(root, Report(), [])["env"]
+    profile = Path(env["USERPROFILE"])
+    for name, folder in (("APPDATA", "Roaming"), ("LOCALAPPDATA", "Local")):
+        want = profile / "AppData" / folder
+        if Path(env[name]) != want or not want.is_dir():
+            failures.append(name)
+            report.fail(f"{name}={env[name]}, want an existing {want}")
+        else:
+            report.ok(f"{name}: AppData/{folder} exists under the isolated USERPROFILE")
+
+
 # --------------------------------------------------------------------------
 
 
@@ -1162,6 +1178,11 @@ def main() -> int:
             )
             report.emit()
             return 1 if report.failures else 0
+        if os.name == "nt" and os.environ.get("ROCM_E2E_DISPOSABLE_WINDOWS") != "1":
+            raise HarnessError(
+                "Windows smoke can change the account's login item; set "
+                "ROCM_E2E_DISPOSABLE_WINDOWS=1 only in a disposable Windows account"
+            )
         return smoke(args)
     except (HarnessError, OSError) as error:
         sys.stderr.write(f"fresh_user_smoke: {error}\n")

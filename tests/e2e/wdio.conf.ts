@@ -26,6 +26,7 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
+import { SevereServiceError } from "webdriverio";
 
 import {
   captureArtifacts,
@@ -98,6 +99,12 @@ export const config: WebdriverIO.Config = {
   autoXvfb: false,
 
   async onPrepare(_config, capabilities) {
+    if (WINDOWS && process.env["ROCM_E2E_DISPOSABLE_WINDOWS"] !== "1") {
+      throw new SevereServiceError(
+        "Windows e2e can change the account's login item; set " +
+          "ROCM_E2E_DISPOSABLE_WINDOWS=1 only in a disposable Windows account",
+      );
+    }
     const runId = process.env["ROCM_E2E_RUN_ID"] ?? "local";
     const root = join(REPO, "test-results", "e2e", runId);
     rmSync(root, { recursive: true, force: true });
@@ -145,7 +152,6 @@ export const config: WebdriverIO.Config = {
     if (visualScale && visualScale !== "1" && visualScale !== "1.0") {
       env["GDK_DPI_SCALE"] = visualScale;
     }
-    driver = await startDriver(env, join(root, "logs"), PORT);
 
     const application = join(stateRoot, "bin", WINDOWS ? "rocm-app.exe" : "rocm-app");
     // Windows: Tauri puts the WebView2 user data folder under
@@ -154,15 +160,14 @@ export const config: WebdriverIO.Config = {
     // location (beside the exe) for DevToolsActivePort, so without this hint
     // the app launches fine while every session dies with "Microsoft Edge
     // failed to start: crashed" — the driver is watching an empty folder.
-    const webviewOptions = WINDOWS
-      ? {
-          userDataFolder: join(
-            env["LOCALAPPDATA"] ?? join(stateRoot, "localappdata"),
-            "com.mikeroysoft.rocm-app",
-            "EBWebView",
-          ),
-        }
-      : undefined;
+    const localAppData = env["LOCALAPPDATA"];
+    if (WINDOWS && !localAppData) {
+      throw new SevereServiceError("Windows isolation did not supply LOCALAPPDATA");
+    }
+    const webviewOptions =
+      WINDOWS && localAppData
+        ? { userDataFolder: join(localAppData, "com.mikeroysoft.rocm-app", "EBWebView") }
+        : undefined;
     if (webviewOptions) {
       mkdirSync(webviewOptions.userDataFolder, { recursive: true });
     }
@@ -180,6 +185,7 @@ export const config: WebdriverIO.Config = {
         }
       }
     }
+    driver = await startDriver(env, join(root, "logs"), PORT);
   },
 
   beforeSession(_config, _capabilities, specs) {

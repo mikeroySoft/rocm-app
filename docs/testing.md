@@ -57,22 +57,23 @@ in reality.
 
 ## Native Windows status
 
-What CI proves on `windows-latest` today: the NSIS installer builds,
-installs, and the installed `rocm.exe` / `rocmd.exe` run and hash-match
-`compatibility.json` (`package (windows nsis)`); the bare app launches under
-fully isolated roots, creates its state, and survives (the fresh-user smoke
-inside `desktop e2e (windows)`); and a WebDriver session can be created
-against the app — the debug port opens when a driver asks (see
-`build_declared_windows` in `src-tauri/src/lib.rs`), msedgedriver attaches,
-and the first spec assertions pass.
+`package (windows nsis)` verifies that the installer builds and installs, and
+that the installed `rocm.exe` and `rocmd.exe` run and hash-match
+`compatibility.json`. `desktop e2e (windows)` checks the bare app with the
+fresh-user smoke, then runs the desktop scenarios and the harness failure path.
+The direct-msedgedriver probe is diagnostic only; `e2e-windows-artifacts`
+carries the sandbox, the driver log, and the WebView2 profile on failure.
 
-What it does not prove yet: the full scenario suite. Windows sessions
-currently collapse partway through a spec ("invalid session id: the browser
-has closed the connection"), so `desktop e2e (windows)` is red and Windows
-desktop-e2e coverage must be treated as **absent** until that job is green.
-The breadcrumb trail lives in the job itself: a direct-msedgedriver probe
-step logs the driver's own words on every run, and `e2e-windows-artifacts`
-carries the sandbox, the driver log, and the WebView2 profile.
+The isolated `USERPROFILE` contains `AppData\Roaming` and `AppData\Local`.
+Setting `APPDATA` and `LOCALAPPDATA` alone was not enough for Tauri's Windows
+known-folder lookup during startup (#50). The Windows smoke uses the `.exe`
+binaries so a successful smoke step no longer silently skips a built app.
+
+Run Windows desktop tests only in a disposable account or VM. Redirecting the
+profile directories does not isolate the Windows login item, and the release
+app can change it. The GitHub-hosted job sets `ROCM_E2E_DISPOSABLE_WINDOWS=1`;
+set it yourself only in a disposable account. The harness does not restore
+the login item.
 
 ## Test layers
 
