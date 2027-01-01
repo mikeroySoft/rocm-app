@@ -534,10 +534,14 @@ def write_login_record(record: dict) -> None:
 
 
 def require_trusted_store(base: Path) -> None:
-    """A store inside the scratch root is a file the app under test could write."""
+    """Refuse a directory that holds the store.
+
+    The app under test could write the store there, and clearing the directory
+    would delete the only copy of the user's values.
+    """
     store = login_item_store()
     if base in store.resolve().parents:
-        raise HarnessError(f"{store} is inside the root; prepare another directory")
+        raise HarnessError(f"{store} is inside {base}; prepare another directory")
 
 
 def require_released(record: dict, own: bool = False) -> None:
@@ -581,9 +585,10 @@ def record_login_item(base: Path, report: Report, owner: int) -> str | None:
 def require_own_changes(record: dict, unfinished: bool) -> None:
     """Refuse to overwrite a login item that the recorded run did not leave.
 
-    A run leaves its own scratch copy registered and enabled, or, from a debug
-    build, no item at all. After an unfinished run a missing item may as well
-    be the user's doing, so there it counts as theirs.
+    A run leaves its staged app registered with `--hidden` and enabled, or, from
+    a debug build, no item at all. Any other command is the user's, even one
+    under the same root. After an unfinished run a missing item may as well be
+    the user's doing, so there it counts as theirs.
     """
     current = {subkey: read_login_item(subkey) for subkey in LOGIN_ITEM_KEYS}
     if current == record["values"]:
@@ -592,7 +597,10 @@ def require_own_changes(record: dict, unfinished: bool) -> None:
     if item is None:
         own = not unfinished
     else:
-        own = Path(record["root"]) in Path(str(item[0])).resolve().parents
+        program, hidden, rest = str(item[0]).rpartition(" --hidden")
+        staged = Path(record["root"]) / "bin" / "rocm-app.exe"
+        # As paths, because Windows may spell the same one differently.
+        own = bool(hidden) and not rest and Path(program).resolve() == staged
     if not own or approval not in (record["values"][LOGIN_ITEM_KEYS[1]], LOGIN_ITEM_ENABLED):
         raise HarnessError(
             f"the login item changed since the run under {record['root']}. Its earlier "
@@ -665,9 +673,13 @@ def prepare(root: Path, report: Report, user_dirs: list[Path] | None = None,
     base = root.resolve()
     owner = owner or os.getpid()
     if run_dir is not None:
-        run_dir = run_dir.resolve()
+        run_dir = run_dir.parent.resolve() / run_dir.name
+        if run_dir.resolve() != run_dir:
+            raise HarnessError(f"{run_dir} is a link, and what it points to is not ours to clear")
         if run_dir not in base.parents:
             raise HarnessError(f"{run_dir} does not hold {base}, so it is not this run's to clear")
+        if winreg is not None:
+            require_trusted_store(run_dir)
         claim_run(run_dir, owner)
 
     candidates = real_user_dirs() if user_dirs is None else [Path(p) for p in user_dirs]
@@ -1094,7 +1106,7 @@ def stage_binaries(root: Path, app: Path, cli: Path, env: dict[str, str],
         raise SmokeSkipped(f"no built app binary at {app}")
     bin_dir = root / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    staged = bin_dir / app.name
+    staged = bin_dir / DEFAULT_APP.name  # the name `require_own_changes` looks for
     shutil.copy2(app, staged)
     staged.chmod(0o755)
 

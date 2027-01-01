@@ -99,15 +99,18 @@ A run killed before `--verify` leaves the test copy registered until the next
 running `--verify` on the killed run's root does the same.
 
 Neither overwrites a login item that somebody else has changed since the run
-started. They fail and keep the record: delete the file to keep the current
-login item, or set it back by hand from the values in the file. A missing login
-item counts as changed once the run's owner is gone. While the owner lives,
-`--verify` restores it, because a debug build removes it.
+started. Only the exact command that the staged app registers,
+`<root>\bin\rocm-app.exe --hidden`, counts as the run's own. Otherwise they fail
+and keep the record: delete the file to keep the current login item, or set it
+back by hand from the values in the file. A missing login item counts as changed
+once the run's owner is gone. While the owner lives, `--verify` restores it,
+because a debug build removes it.
 
 The harness also passes `--clear DIR`, on every platform: `--prepare` empties the
 run directory itself, after it has made sure that no other run is using it. A
 second run with the same `ROCM_E2E_RUN_ID` is refused and the first keeps its
-files. The claim is `test-results/e2e/<runId>.owner`.
+files. The claim is `test-results/e2e/<runId>.owner`. A `DIR` that is a symlink
+or junction, or that holds the login item record, is refused too.
 
 ## Test layers
 

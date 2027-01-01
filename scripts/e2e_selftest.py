@@ -281,18 +281,25 @@ def main() -> int:
     root = REPO / "test-results" / "e2e" / RUN_ID
     print(f"e2e harness self-test  (config {CONFIG}, retry bound {RETRY_BOUND}, run {RUN_ID})")
     code, output = run_suite(report)
-    attempts = check_outcome(report, root, code)
-    check_artifacts(report, root)
+    attempts = 0
+    try:
+        # wdio's claim ended when it exited. Without a new one another run could
+        # take the directory while this one reads and deletes it.
+        smoke.claim_run(root, os.getpid())
+    except smoke.HarnessError as error:
+        report.fail(f"the run directory is not this run's any more: {error}")
+    else:
+        attempts = check_outcome(report, root, code)
+        check_artifacts(report, root)
 
     if report.failures:
         tail = "\n".join(output.splitlines()[-40:])
         print("--- wdio output (tail) ---")
         print(tail)
     elif not args.keep:
-        # The passing case leaves nothing behind; a failure keeps everything.
+        # A failure keeps everything. The claim and its lock stay here too: they
+        # protect the directory until this process exits.
         shutil.rmtree(root, ignore_errors=True)
-        for claim in root.parent.glob(f"{RUN_ID}.*"):
-            claim.unlink()
     else:
         report.note(f"kept {root}")
 
