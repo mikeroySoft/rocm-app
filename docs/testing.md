@@ -75,16 +75,24 @@ directories under its `USERPROFILE`. The app resolves its data directory
 through `SHGetKnownFolderPath`, which ignores `APPDATA` and fails when the
 directory is missing. Without them every session died with "invalid session id:
 session deleted as the browser has closed the connection" (#50): the app exits
-during setup, after the driver has attached.
+during setup, after the driver has attached. `desktop e2e (windows)` failed
+that way in run 52993777319 and passed in run 53003124317, which added them.
 
 The registry cannot be isolated that way: `HKCU` is always the logged-on
 user's, and a release build registers itself to start at login. So
 `fresh_user_smoke.py --prepare` records the login item and `--verify` puts it
 back, including its absence, or fails. The record is
-`%LOCALAPPDATA%\rocm-app-e2e\login-item.txt`, outside the scratch root. A run
-killed before `--verify` leaves the test copy registered until the next
-`--prepare`, which restores the recorded login item before recording again;
-running `--verify` on the killed run's root does the same.
+`%USERPROFILE%\AppData\Local\rocm-app-e2e\login-item.txt`, outside the scratch
+root; both commands refuse to run where that path falls inside it. A run killed
+before `--verify` leaves the test copy registered until the next `--prepare`,
+which restores the recorded login item before recording again; running
+`--verify` on the killed run's root does the same.
+
+Neither overwrites a login item that somebody else has changed since the run
+started. They fail and keep the record: delete the file to keep the current
+login item, or set it back by hand from the values in the file. One case cannot
+be told apart: `--verify` restores a login item that is missing, because a
+debug build removes it.
 
 ## Test layers
 

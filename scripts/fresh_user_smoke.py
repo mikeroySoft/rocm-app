@@ -91,6 +91,8 @@ LOGIN_ITEM_KEYS = (
     r"Software\Microsoft\Windows\CurrentVersion\Run",
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
 )
+# What the plugin writes to the second one; the first gets the app's own path.
+LOGIN_ITEM_ENABLED = (b"\x02" + bytes(11), 3)  # 3 is REG_BINARY
 # The real values while a run is out, kept with the user's own files: the scratch
 # root gets deleted, and what it holds must not decide what the registry gets.
 LOGIN_ITEM_STORE = Path(
@@ -325,7 +327,8 @@ def read_login_record() -> dict | None:
         return None
     try:
         record = ast.literal_eval(text)
-        if record["values"] is None or set(record["values"]) == set(LOGIN_ITEM_KEYS):
+        known = record["values"] is None or set(record["values"]) == set(LOGIN_ITEM_KEYS)
+        if known and record["root"] and record["run"]:
             return record
     except (KeyError, SyntaxError, TypeError, ValueError):
         pass
@@ -341,6 +344,12 @@ def write_login_record(record: dict) -> None:
     os.replace(partial, LOGIN_ITEM_STORE)
 
 
+def require_trusted_store(base: Path) -> None:
+    """Under an isolated `USERPROFILE` the store is a file the app could write."""
+    if base in LOGIN_ITEM_STORE.resolve().parents:
+        raise HarnessError(f"{LOGIN_ITEM_STORE} is inside the root; run this outside isolation")
+
+
 def record_login_item(base: Path, report: Report) -> str | None:
     """Remember the real login item before the app under test can replace it.
 
@@ -348,22 +357,46 @@ def record_login_item(base: Path, report: Report) -> str | None:
     """
     if winreg is None:
         return None
-    if base in LOGIN_ITEM_STORE.parents:
-        raise HarnessError(f"{LOGIN_ITEM_STORE} is inside the root; prepare outside isolation")
+    require_trusted_store(base)
     previous = read_login_record()
     if previous and previous["values"] is not None:
         # That run was killed, and what is registered now may be its scratch copy.
         report.note(f"restoring the login item from an unfinished run: {previous['root']}")
-        restore_login_item(previous, report)
+        restore_login_item(previous, report, unfinished=True)
     run = secrets.token_hex(8)
     values = {subkey: read_login_item(subkey) for subkey in LOGIN_ITEM_KEYS}
     write_login_record({"root": str(base), "run": run, "values": values})
     return run
 
 
-def restore_login_item(record: dict, report: Report) -> None:
+def require_own_changes(record: dict, unfinished: bool) -> None:
+    """Refuse to overwrite a login item that the recorded run did not leave.
+
+    A run leaves its own scratch copy registered and enabled, or, from a debug
+    build, no item at all. After an unfinished run a missing item may as well
+    be the user's doing, so there it counts as theirs.
+    """
+    current = {subkey: read_login_item(subkey) for subkey in LOGIN_ITEM_KEYS}
+    if current == record["values"]:
+        return
+    item, approval = (current[subkey] for subkey in LOGIN_ITEM_KEYS)
+    if item is None:
+        own = not unfinished
+    else:
+        own = Path(record["root"]) in Path(str(item[0])).resolve().parents
+    if not own or approval not in (record["values"][LOGIN_ITEM_KEYS[1]], LOGIN_ITEM_ENABLED):
+        raise HarnessError(
+            f"the login item changed since the run under {record['root']}. Its earlier "
+            f"values stay in {LOGIN_ITEM_STORE}; delete that file to keep the current ones"
+        )
+
+
+def restore_login_item(record: dict, report: Report, unfinished: bool = False) -> None:
     """Put the recorded values back, and keep them on record until they are."""
-    for subkey, saved in record["values"].items():
+    require_own_changes(record, unfinished)
+    # The app's path goes last: while it is there, a retry knows whose item it is.
+    for subkey in reversed(LOGIN_ITEM_KEYS):
+        saved = record["values"][subkey]
         if read_login_item(subkey) == saved:
             continue
         with winreg.OpenKey(
@@ -389,6 +422,7 @@ def check_login_item(base: Path, run: object, report: Report) -> None:
     if winreg is None:
         return
     try:
+        require_trusted_store(base)
         record = read_login_record()
         if record is None or (record["root"], record["run"]) != (str(base), run):
             report.fail(f"login item not checked: {LOGIN_ITEM_STORE} has no record of this run")
@@ -396,7 +430,7 @@ def check_login_item(base: Path, run: object, report: Report) -> None:
             restore_login_item(record, report)
             report.ok("login item is what it was before the run")
     except (HarnessError, OSError) as error:
-        report.fail(f"login item not restored, values kept in {LOGIN_ITEM_STORE}: {error}")
+        report.fail(f"login item not restored from {LOGIN_ITEM_STORE}: {error}")
 
 
 # --------------------------------------------------------------------------
@@ -932,11 +966,11 @@ def private_bus_prefix(env: dict[str, str], report: Report) -> list[str]:
     return [launcher, "--"]
 
 
-def run_app(staged: Path, root: Path, env: dict[str, str], timeout: float,
-            report: Report, prefix: list[str]) -> subprocess.Popen:
-    """Launch hidden, wait for the app's own state, require it to survive."""
+def launch_app(staged: Path, root: Path, env: dict[str, str],
+               prefix: list[str]) -> subprocess.Popen:
+    """Start the app hidden. The caller owns the process from here on."""
     with (root / "app.log").open("wb") as log:
-        proc = subprocess.Popen(
+        return subprocess.Popen(
             [*prefix, str(staged), "--hidden"],
             cwd=str(root),
             env=env,
@@ -945,6 +979,9 @@ def run_app(staged: Path, root: Path, env: dict[str, str], timeout: float,
             start_new_session=True,
         )
 
+
+def watch_app(proc: subprocess.Popen, root: Path, timeout: float, report: Report) -> None:
+    """Wait for the app's own state, then require the app to survive."""
     state = app_state_dir(root)
     deadline = time.monotonic() + timeout
     settle = deadline
@@ -952,20 +989,19 @@ def run_app(staged: Path, root: Path, env: dict[str, str], timeout: float,
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             report_exit(proc, root, report)
-            return proc
+            return
         if not wrote and non_empty(state):
             wrote = True
             settle = min(time.monotonic() + SETTLE_SECONDS, deadline)
             report.ok(f"app created {state.name} under the isolated root")
         if wrote and time.monotonic() >= settle:
             report.ok(f"app still running {SETTLE_SECONDS:.0f}s after writing its state")
-            return proc
+            return
         time.sleep(0.25)
     if not wrote:
         report.fail(
             f"app wrote no state to {state} within {timeout:.0f}s: {log_tail(root)}"
         )
-    return proc
 
 
 def smoke(args: argparse.Namespace) -> int:
@@ -973,7 +1009,8 @@ def smoke(args: argparse.Namespace) -> int:
     report = Report()
     real = args.real_gpu_read_only
     report.head("fresh-user smoke (real GPU, read-only)" if real else "fresh-user smoke")
-    root = Path(tempfile.mkdtemp(prefix="rocm-fresh-user-", dir=_tmp_base()))
+    root = Path(tempfile.mkdtemp(prefix="rocm-fresh-user-", dir=_tmp_base())).resolve()
+    launched = False
     app_proc: subprocess.Popen | None = None
     xvfb_proc: subprocess.Popen | None = None
     manifest: dict[str, object] | None = None
@@ -1001,9 +1038,12 @@ def smoke(args: argparse.Namespace) -> int:
         staged = stage_binaries(root, args.app, cli, env, report, fixture=not real)
         xvfb_proc = ensure_display(env, args.xvfb, report)
         prefix = private_bus_prefix(env, report)
-        app_proc = run_app(staged, root, env, args.timeout, report, prefix)
+        launched = True
+        app_proc = launch_app(staged, root, env, prefix)
+        watch_app(app_proc, root, args.timeout, report)
         stop_process(app_proc)
-        app_proc = None
+        if app_proc.poll() is None:
+            raise HarnessError("the app did not stop")
         if real:
             check_real_gpu(root / "bin" / ("rocm.exe" if os.name == "nt" else "rocm"),
                            env, root, report)
@@ -1020,9 +1060,12 @@ def smoke(args: argparse.Namespace) -> int:
         # the next run's display number.
         stop_process(app_proc)
         stop_process(xvfb_proc)
-        # Also here, for a run that never reached `verify`.
-        if manifest is not None:
-            check_login_item(root.resolve(), manifest["loginItemRun"], report)
+        # Also here, for a run that never reached `verify`. A live app can still
+        # register itself, so then the record waits for the next `--prepare`.
+        if launched and (app_proc is None or app_proc.poll() is None):
+            report.fail("login item not checked: the app may still be running")
+        elif manifest is not None:
+            check_login_item(root, manifest["loginItemRun"], report)
         if args.keep:
             report.note(f"kept scratch root {root}")
         else:

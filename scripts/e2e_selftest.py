@@ -258,6 +258,9 @@ def main() -> int:
     root = REPO / "test-results" / "e2e" / RUN_ID
     shutil.rmtree(root, ignore_errors=True)
     print(f"e2e harness self-test  (config {CONFIG}, retry bound {RETRY_BOUND})")
+    if root.exists():
+        report.fail(f"could not clear {root}; what it holds would pass for this run's proof")
+        return report.finish()
 
     code, output = run_suite(report)
     attempts = check_outcome(report, root, code)
