@@ -1555,11 +1555,12 @@ def report_login_item_case(
     wrong = []
     starts = itertools.count(1)
 
-    def launch(before: dict, after_launch: dict) -> None:
+    def launch(before: dict, after_launch: dict, killed: bool = True) -> None:
         winreg.values = dict(before)
         live[os.getpid()] = next(starts)
         prepare(root, Report(), [])
-        live.clear()
+        if killed:
+            live.clear()
         winreg.values = dict(after_launch)
 
     def expect(label: str, target: Path, want: dict, passes: bool = True) -> None:
@@ -1574,7 +1575,7 @@ def report_login_item_case(
             wrong.append(f"{label}: verify {'failed' if passes else 'passed'} {result.failures}")
 
     for label, (before, after_launch) in cases.items():
-        launch(before, after_launch)
+        launch(before, after_launch, killed=False)
         expect(label, root, before)
         winreg.values = {run: installed}
         expect(f"{label}, then changed by the user", root, {run: installed})
@@ -1631,8 +1632,8 @@ def report_login_item_case(
             pass
         if winreg.values != chosen or store.read_text(encoding="utf-8") != kept:
             wrong.append(f"login item {label} after an unfinished run: left {winreg.values}")
-        if chosen:
-            expect(f"login item {label}, then verified", root, chosen, passes=False)
+        live.clear()
+        expect(f"login item {label}, then verified", root, chosen, passes=False)
         winreg.values = dict(scratch)
         expect(f"login item {label}, then back to the run's", root, original)
 
@@ -1681,6 +1682,18 @@ def report_ownership_case(
         if (winreg.values, login_item_store().read_bytes()) != before:
             wrong.append(f"{label}: changed the record or left {winreg.values}")
 
+    owner = os.getpid()
+
+    def impostor(result: Report) -> None:
+        command = ["", "--verify", str(first), "--allow-unused", "--owner", str(owner)]
+        with (
+            mock.patch.object(os, "getpid", return_value=0),
+            mock.patch.object(sys, "argv", command),
+            mock.patch.object(Report, "emit"),
+        ):
+            if main() != 0:
+                result.fail("refused")
+
     def settled(label: str, root: Path) -> None:
         result = Report()
         verify(root, [], True, result)
@@ -1696,6 +1709,7 @@ def report_ownership_case(
     refused("second run", lambda out: prepare(second, out, []))
     with mock.patch.object(os, "getpid", return_value=0):
         refused("verify by another process", lambda out: verify(first, [], True, out))
+    refused("verify by another process that names the owner", impostor)
 
     # A program that is running cannot be opened for writing, nor can a directory.
     app = first / "bin" / "rocm-app.exe"

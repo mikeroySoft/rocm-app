@@ -205,7 +205,7 @@ def self_test(report: Report) -> int:
         verdict = not outcome.failures
         report.check(verdict == expected, f"{label}: {'accepted' if verdict else 'rejected'}")
     report.check(
-        stale_run_is_refused(), "an earlier run's directory that cannot be cleared is refused"
+        other_run_is_left_alone(), "another run's directory is neither its proof nor cleared"
     )
     report.check(
         SENTINEL.search("x ROCM-E2E-SENTINEL-0123abcd y") is not None,
@@ -218,23 +218,28 @@ def self_test(report: Report) -> int:
     return report.finish()
 
 
-def stale_run_is_refused() -> bool:
-    """A kept run's proof must not vouch for a run that died before its own."""
+def other_run_is_left_alone() -> bool:
+    """A second run while another is going, which wdio refuses to start.
+
+    The other run's directory holds everything a passing one leaves. It must
+    not vouch for this run, and the other run still needs it.
+    """
     with tempfile.TemporaryDirectory() as name:
-        root = Path(name) / "test-results" / "e2e" / RUN_ID
+        root = Path(name) / "test-results" / "e2e" / "selftest"
         kept = root / "artifacts" / "kept"
         kept.mkdir(parents=True)
         for artifact in REQUIRED_ARTIFACTS:
             (kept / artifact).write_text("x" * 2048)
         (root / "attempts.log").write_text("attempt\n" * EXPECTED_ATTEMPTS)
         (root / ISOLATION_PROOF).write_text("isolation held\n")
+        held = sorted(root.rglob("*"))
         with (
             mock.patch.dict(globals(), REPO=Path(name), run_suite=lambda _report: (1, "")),
-            mock.patch.object(shutil, "rmtree"),
             mock.patch.object(sys, "argv", ["e2e_selftest.py"]),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            return main() != 0
+            refused = main() != 0
+        return refused and sorted(root.rglob("*")) == held
 
 
 def main() -> int:
