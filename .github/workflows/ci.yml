@@ -82,6 +82,7 @@ jobs:
           python3 scripts/fresh_user_smoke.py --self-test
           python3 scripts/e2e_selftest.py --self-test
           python3 scripts/wayland_desktop_check.py --self-test
+          npx tsx --test tests/e2e/self-test/driver-port.test.ts
 
   package-linux:
     name: package (linux deb+rpm)

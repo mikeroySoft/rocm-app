@@ -171,6 +171,8 @@ export const config: WebdriverIO.Config = {
     if (webviewOptions) {
       mkdirSync(webviewOptions.userDataFolder, { recursive: true });
     }
+
+    driver = await startDriver(env, join(root, "logs"), PORT);
     for (const capability of capabilities as WebdriverIO.Capabilities[]) {
       const options = (
         capability as unknown as Record<
@@ -185,7 +187,6 @@ export const config: WebdriverIO.Config = {
         }
       }
     }
-    driver = await startDriver(env, join(root, "logs"), PORT);
   },
 
   beforeSession(_config, _capabilities, specs) {
