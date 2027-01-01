@@ -78,7 +78,7 @@ name = "rocm_app_lib"
 crate-type = ["lib", "cdylib"]
 
 [build-dependencies]
-tauri-build = { version = "2.6.3", features = [] }
+tauri-build = { version = "2.8.1", features = [] }
 
 [dependencies]
 rocm-app-core = { path = "crates/rocm-app-core" }
@@ -86,7 +86,7 @@ serde.workspace = true
 serde_json.workspace = true
 # `tray-icon` gates the whole `tauri::tray` module; without it `TrayIconBuilder`
 # does not exist.
-tauri = { version = "2.11.5", features = ["tray-icon"] }
+tauri = { version = "2.13.1", features = ["tray-icon"] }
 # `Window::start_resize_dragging` takes a `tauri_runtime::ResizeDirection`, and
 # `tauri` re-exports the method but not the type. Same crate, same version
 # `tauri` already resolves — this only makes it nameable.
@@ -107,4 +107,4 @@ tauri-plugin-dialog = "2"
 # toolkit's own title bar off it. Pinned to the version tao already resolves;
 # a mismatch would hand back a different `ApplicationWindow` type.
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18.2"
+gtk = "0.19"

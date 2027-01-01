@@ -39,8 +39,10 @@ fn window_state_flags() -> StateFlags {
 
 fn window_state_flags_for(wayland: bool) -> StateFlags {
     if wayland {
-        // Wayland owns placement, and restoring a physical size before GTK's
-        // fractional scale settles leaves client-side titlebar hitboxes stale.
+        // Wayland owns placement. Size is saved in physical pixels but restored
+        // while the window is still hidden, when GTK reports the scale of the
+        // first monitor rather than the one the window will open on: with a 1x
+        // and a 2x monitor, the window doubles in size on every launch.
         StateFlags::all() & !(StateFlags::SIZE | StateFlags::POSITION)
     } else {
         StateFlags::all()
@@ -184,7 +186,7 @@ pub fn run() {
 /// Edge failed to start: crashed" while the same binary ran fine launched
 /// bare — measured by the CI probe step, which failed identically with and
 /// without a user-data-folder hint. When the variable is present (only a
-/// driver plants it), append it to wry's own defaults (wry 0.55.1,
+/// driver plants it), append it to wry's own defaults (wry 0.58.3,
 /// src/webview2/mod.rs). An undriven launch sees no variable and builds the
 /// exact arguments wry would have chosen, so no debug port ever opens
 /// unless the environment explicitly asked for one.
@@ -244,6 +246,22 @@ mod tests {
             window_state_flags_for(false).bits(),
             StateFlags::all().bits()
         );
+    }
+
+    /// #31: before 0.36, tao covered its Wayland title bar with an overlay that
+    /// swallowed every click on the window buttons until a resize. Only `tauri`
+    /// chooses the tao version, so the lockfile is where a downgrade would show.
+    #[test]
+    fn locked_tao_has_the_wayland_titlebar_fix() {
+        let version = include_str!("../Cargo.lock")
+            .lines()
+            .skip_while(|line| *line != "name = \"tao\"")
+            .nth(1)
+            .and_then(|line| line.strip_prefix("version = \"")?.strip_suffix('"'))
+            .expect("tao is locked");
+        let mut parts = version.split('.').map(|part| part.parse::<u32>().unwrap());
+        let release = (parts.next().unwrap(), parts.next().unwrap());
+        assert!(release >= (0, 36), "tao {version} predates the fix");
     }
 
     #[cfg(target_os = "linux")]

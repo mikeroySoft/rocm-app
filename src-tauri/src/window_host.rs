@@ -5,17 +5,8 @@
 //! The app-drawn window frame.
 //!
 //! The main window is declared `decorations: false`, so its title bar is HTML
-//! (`src/shell/AppFrame.tsx`). Two reasons, in this order:
-//!
-//! 1. The frame is part of the product's surface, not the desktop's, so it can
-//!    carry the app's own navigation and status.
-//! 2. On Wayland it steps around #31. tao 0.35 wraps the GTK `HeaderBar` in an
-//!    `EventBox` with `set_above_child(true)`, which swallows clicks on the
-//!    minimise/maximise/close buttons until a reallocation re-stacks it. GTK
-//!    does not allocate or hit-test the titlebar widget of an undecorated
-//!    window (`update_window_buttons` clears its child-visibility), so the
-//!    overlay is never in the input path, and buttons drawn in the webview are
-//!    not GTK widgets at all.
+//! (`src/shell/AppFrame.tsx`): the frame is part of the product's surface, not
+//! the desktop's, so it can carry the app's own navigation and status.
 //!
 //! # Capability posture is unchanged
 //!
@@ -84,13 +75,11 @@ pub fn window_start_resize(window: Window, direction: ResizeDirection) {
 
 /// Take the toolkit's own title bar off a window.
 ///
-/// `decorations: false` is not enough on Linux. tao 0.35 calls
-/// `WlHeader::setup` for *every* Wayland window (`platform_impl/linux/
-/// window.rs`, before it applies the decorations flag), which installs a GTK
-/// `HeaderBar` wrapped in an `EventBox` with `set_above_child(true)` as the
-/// window's titlebar widget. The result is a second, real title bar above the
-/// app's own — and its buttons are the dead ones from #31, because that
-/// `EventBox` swallows their clicks until a reallocation re-stacks it.
+/// `decorations: false` still leaves a titlebar widget on Wayland: tao gives
+/// an undecorated window an empty `EventBox` as its titlebar, so that the
+/// compositor does not draw decorations of its own (`platform_impl/linux/
+/// window.rs`). Hiding it keeps that effect and guarantees the box never takes
+/// space or input above the app's own title bar.
 ///
 /// Hidden rather than unset: `gtk_window_set_titlebar(NULL)` on a realized
 /// window unrealizes it (gtkwindow.c warns and does exactly that), and the
