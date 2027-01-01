@@ -87,10 +87,12 @@ wherever `USERPROFILE` points; both commands refuse a scratch root that contains
 it.
 
 One run at a time owns the login item. On Windows `--prepare` needs
-`--owner PID`, a process that lives as long as the run does: the harness passes
-its own, and in PowerShell `--owner $PID` is the shell. Pass the same one to
-`--verify`. Until the values are back, or that process and the app under test
-have both exited, another `--prepare` or `--verify` fails and changes nothing.
+`--owner PID`, a process that started it and lives as long as the run does: the
+harness passes its own, and in PowerShell `--owner $PID` is the shell. Until the
+values are back, or that process and the app under test have both exited,
+another `--prepare` fails and changes nothing. So does a `--verify` that the
+owner did not start; the script looks up its own ancestors and takes nobody's
+word for it.
 
 A run killed before `--verify` leaves the test copy registered until the next
 `--prepare`, which restores the recorded login item before recording again;
@@ -98,9 +100,14 @@ running `--verify` on the killed run's root does the same.
 
 Neither overwrites a login item that somebody else has changed since the run
 started. They fail and keep the record: delete the file to keep the current
-login item, or set it back by hand from the values in the file. One case cannot
-be told apart: `--verify` restores a login item that is missing, because a
-debug build removes it.
+login item, or set it back by hand from the values in the file. A missing login
+item counts as changed once the run's owner is gone. While the owner lives,
+`--verify` restores it, because a debug build removes it.
+
+The harness also passes `--clear DIR`, on every platform: `--prepare` empties the
+run directory itself, after it has made sure that no other run is using it. A
+second run with the same `ROCM_E2E_RUN_ID` is refused and the first keeps its
+files. The claim is `test-results/e2e/<runId>.owner`.
 
 ## Test layers
 

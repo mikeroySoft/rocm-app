@@ -23,7 +23,7 @@
  * writes it; each spec file therefore gets its own boot and its own scenario.
  */
 
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { join } from "node:path";
 
@@ -100,14 +100,14 @@ export const config: WebdriverIO.Config = {
   async onPrepare(_config, capabilities) {
     const runId = process.env["ROCM_E2E_RUN_ID"] ?? "local";
     const root = join(REPO, "test-results", "e2e", runId);
-    rmSync(root, { recursive: true, force: true });
-    mkdirSync(join(root, "logs"), { recursive: true });
-    mkdirSync(join(root, "artifacts"), { recursive: true });
+    const stateRoot = join(root, "state");
+    const env = prepareIsolation(root, stateRoot);
+    // Not before: `onComplete` runs even when this hook throws, and a refused
+    // run must not verify, or write into, the directory of the one in its way.
     process.env["ROCM_E2E_ROOT"] = root;
     process.env["ROCM_E2E_REAL_HOME"] = homedir();
-
-    const stateRoot = join(root, "state");
-    const env = prepareIsolation(stateRoot);
+    mkdirSync(join(root, "logs"), { recursive: true });
+    mkdirSync(join(root, "artifacts"), { recursive: true });
     stage(stateRoot);
     mkdirSync(join(stateRoot, "fixture"), { recursive: true });
 

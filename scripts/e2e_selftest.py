@@ -34,6 +34,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -43,7 +44,9 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 CONFIG = "tests/e2e/wdio.selftest.conf.ts"
-RUN_ID = "selftest"
+#: New every time, so nothing another run left behind can pass for this run's
+#: proof, and no other run's directory is ever in the way.
+RUN_ID = f"selftest-{secrets.token_hex(4)}"
 
 #: Mirrors `RETRY_BOUND` in `tests/e2e/wdio.selftest.conf.ts`. Restated here
 #: rather than parsed out of TypeScript: a check that reads its expectation
@@ -261,12 +264,7 @@ def main() -> int:
         return self_test(report)
 
     root = REPO / "test-results" / "e2e" / RUN_ID
-    shutil.rmtree(root, ignore_errors=True)
-    print(f"e2e harness self-test  (config {CONFIG}, retry bound {RETRY_BOUND})")
-    if root.exists():
-        report.fail(f"could not clear {root}; what it holds would pass for this run's proof")
-        return report.finish()
-
+    print(f"e2e harness self-test  (config {CONFIG}, retry bound {RETRY_BOUND}, run {RUN_ID})")
     code, output = run_suite(report)
     attempts = check_outcome(report, root, code)
     check_artifacts(report, root)
@@ -278,6 +276,8 @@ def main() -> int:
     elif not args.keep:
         # The passing case leaves nothing behind; a failure keeps everything.
         shutil.rmtree(root, ignore_errors=True)
+        for claim in root.parent.glob(f"{RUN_ID}.*"):
+            claim.unlink()
     else:
         report.note(f"kept {root}")
 

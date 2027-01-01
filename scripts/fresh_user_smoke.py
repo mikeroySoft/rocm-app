@@ -34,8 +34,8 @@ Usage:
     python3 scripts/fresh_user_smoke.py                      # full smoke
     python3 scripts/fresh_user_smoke.py --real-gpu-read-only # real CLI + GPU, state untouched
     python3 scripts/fresh_user_smoke.py --emit-env /tmp/iso
-    python3 scripts/fresh_user_smoke.py --prepare /tmp/iso --owner $$
-    python3 scripts/fresh_user_smoke.py --verify /tmp/iso --owner $$ --scan test-results/e2e
+    python3 scripts/fresh_user_smoke.py --prepare /tmp/iso --owner $$    # PowerShell: $PID
+    python3 scripts/fresh_user_smoke.py --verify /tmp/iso --scan test-results/e2e
     python3 scripts/fresh_user_smoke.py --verify /tmp/iso --allow-unused
     python3 scripts/fresh_user_smoke.py --self-test
 """
@@ -50,6 +50,7 @@ import hashlib
 import importlib.util
 import itertools
 import json
+import math
 import os
 import re
 import secrets
@@ -68,6 +69,8 @@ try:
     import msvcrt
     import winreg
 except ImportError:  # not Windows: the login item is a file under the isolated HOME
+    import fcntl
+
     msvcrt = winreg = None
 
 APP_ROOT = Path(__file__).resolve().parent.parent
@@ -304,6 +307,136 @@ def plant_sentinel(directory: Path) -> dict[str, object]:
 
 
 # --------------------------------------------------------------------------
+# Who owns a run
+# --------------------------------------------------------------------------
+
+
+def process_info(pid: int) -> tuple[int, int] | None:
+    """When a process started and its parent's pid, or None once it has exited.
+
+    Pids are reused, so only pid and start time together name one process.
+    """
+    if os.name != "nt":
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, ProcessLookupError):
+            return None
+        fields = stat.rpartition(")")[2].split()  # the name before it may hold anything
+        return int(fields[19]), int(fields[1])
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    query_limited_information, invalid_parameter, still_active = 0x1000, 87, 259
+    handle = kernel32.OpenProcess(query_limited_information, False, wintypes.DWORD(pid))
+    if not handle:
+        if ctypes.get_last_error() == invalid_parameter:  # no such process
+            return None
+        raise ctypes.WinError(ctypes.get_last_error())
+    handle = wintypes.HANDLE(handle)
+    try:
+        code = wintypes.DWORD()
+        created, *others = (wintypes.FILETIME() for _ in range(4))
+        if not kernel32.GetExitCodeProcess(
+            handle, ctypes.byref(code)
+        ) or not kernel32.GetProcessTimes(
+            handle, ctypes.byref(created), *(ctypes.byref(other) for other in others)
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if code.value != still_active:
+            return None
+        # PROCESS_BASIC_INFORMATION: six pointer-sized fields, the parent's pid last.
+        basic = (ctypes.c_size_t * 6)()
+        status = ctypes.WinDLL("ntdll").NtQueryInformationProcess(
+            handle, 0, basic, wintypes.ULONG(ctypes.sizeof(basic)), None
+        )
+        if status:
+            raise OSError(f"NtQueryInformationProcess({pid}) failed: {status & 0xFFFFFFFF:#x}")
+        return created.dwHighDateTime << 32 | created.dwLowDateTime, basic[5]
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def still_running(owner: tuple[int, int]) -> bool:
+    pid, started = owner
+    info = process_info(pid)
+    return info is not None and info[0] == started
+
+
+def lineage() -> dict[int, int]:
+    """This process and its ancestors, pid to start time.
+
+    Asked of the system, because a pid that a caller names proves nothing.
+    """
+    found: dict[int, int] = {}
+    pid, child_started = os.getpid(), math.inf
+    while pid not in found:
+        try:
+            info = process_info(pid)
+        except OSError:  # another account's process
+            break
+        # A parent that started after its child has exited, and its pid was reused.
+        if info is None or info[0] > child_started:
+            break
+        found[pid] = child_started = info[0]
+        pid = info[1]
+    return found
+
+
+def name_owner(pid: int) -> tuple[int, int]:
+    """Pid and start time of the process a run belongs to until it exits."""
+    started = lineage().get(pid)
+    if started is None:
+        raise HarnessError(f"process {pid} did not start this one, so it cannot own the run")
+    return pid, started
+
+
+def wait_for(done) -> bool:
+    deadline = time.monotonic() + RELEASE_SECONDS
+    while not done():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+@contextlib.contextmanager
+def file_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as handle:
+
+        def locked() -> bool:
+            try:
+                if msvcrt is None:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return False
+            return True
+
+        if not wait_for(locked):
+            raise HarnessError(f"another run holds {path}")
+        try:
+            yield
+        finally:
+            if msvcrt is not None:  # elsewhere closing the file is enough
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def claim_run(run_dir: Path, owner: int) -> None:
+    """Take `run_dir` for the process `owner` until it exits, or refuse.
+
+    The claim is beside the directory, which its new owner is about to empty.
+    """
+    claim = run_dir.with_name(f"{run_dir.name}.owner")
+    with file_lock(run_dir.with_name(f"{run_dir.name}.lock")):
+        if claim.exists():
+            previous = json.loads(claim.read_text(encoding="utf-8"))
+            if still_running(previous):
+                raise HarnessError(f"the run in {run_dir} is still going (process {previous[0]})")
+        claim.write_text(json.dumps(name_owner(owner)), encoding="utf-8")
+
+
+# --------------------------------------------------------------------------
 # The Windows login item
 # --------------------------------------------------------------------------
 
@@ -334,45 +467,6 @@ def user_profile() -> Path:
         kernel32.CloseHandle(token)
 
 
-def process_start(pid: int) -> int | None:
-    """When a process started, or None once it has exited.
-
-    Windows reuses pids, so only the two together name one process.
-    """
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    query_limited_information, invalid_parameter, still_active = 0x1000, 87, 259
-    handle = kernel32.OpenProcess(query_limited_information, False, wintypes.DWORD(pid))
-    if not handle:
-        if ctypes.get_last_error() == invalid_parameter:  # no such process
-            return None
-        raise ctypes.WinError(ctypes.get_last_error())
-    handle = wintypes.HANDLE(handle)
-    try:
-        code = wintypes.DWORD()
-        created, *others = (wintypes.FILETIME() for _ in range(4))
-        if not kernel32.GetExitCodeProcess(
-            handle, ctypes.byref(code)
-        ) or not kernel32.GetProcessTimes(
-            handle, ctypes.byref(created), *(ctypes.byref(other) for other in others)
-        ):
-            raise ctypes.WinError(ctypes.get_last_error())
-        if code.value != still_active:
-            return None
-        return created.dwHighDateTime << 32 | created.dwLowDateTime
-    finally:
-        kernel32.CloseHandle(handle)
-
-
-def wait_for(done) -> bool:
-    deadline = time.monotonic() + RELEASE_SECONDS
-    while not done():
-        if time.monotonic() >= deadline:
-            return False
-        time.sleep(0.1)
-    return True
-
-
 def app_running(base: Path) -> bool:
     """Whether a program staged under `base` may still be running.
 
@@ -395,26 +489,9 @@ def login_item_store() -> Path:
     return user_profile() / "AppData" / "Local" / "rocm-app-e2e" / "login-item.txt"
 
 
-@contextlib.contextmanager
 def login_item_lock():
     """Keep two invocations from reading or changing the record at once."""
-    path = login_item_store().with_suffix(".lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("ab") as handle:
-
-        def locked() -> bool:
-            try:
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError:
-                return False
-            return True
-
-        if not wait_for(locked):
-            raise HarnessError(f"another run is using the login item ({path} is locked)")
-        try:
-            yield
-        finally:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    return file_lock(login_item_store().with_suffix(".lock"))
 
 
 def read_login_item(subkey: str) -> tuple[object, int] | None:
@@ -463,15 +540,16 @@ def require_trusted_store(base: Path) -> None:
         raise HarnessError(f"{store} is inside the root; prepare another directory")
 
 
-def require_released(record: dict, caller: int | None = None) -> None:
+def require_released(record: dict, own: bool = False) -> None:
     """Refuse while the run that made `record` may still change the login item.
 
-    Only the run itself, as `caller`, may settle it earlier, and not even then
-    with its app alive: that could register itself again afterwards.
+    Only the run itself (`own`) may settle it earlier, and not even then with
+    its app alive: that could register itself again afterwards.
     """
-    pid, started = record["owner"]
-    if pid != caller and process_start(pid) == started:
-        raise HarnessError(f"the run under {record['root']} is still going (process {pid})")
+    if not own and still_running(record["owner"]):
+        raise HarnessError(
+            f"the run under {record['root']} is still going (process {record['owner'][0]})"
+        )
     if not wait_for(lambda: not app_running(Path(record["root"]))):
         raise HarnessError(f"the app under {record['root']} is still running")
 
@@ -492,13 +570,10 @@ def record_login_item(base: Path, report: Report, owner: int) -> str | None:
             # That run was killed, and what is registered now may be its scratch copy.
             report.note(f"restoring the login item from an unfinished run: {previous['root']}")
             restore_login_item(previous, report, unfinished=True)
-        started = process_start(owner)
-        if started is None:
-            raise HarnessError(f"process {owner} is not running, so it cannot own this run")
         run = secrets.token_hex(8)
         values = {subkey: read_login_item(subkey) for subkey in LOGIN_ITEM_KEYS}
         write_login_record(
-            {"root": str(base), "run": run, "owner": (owner, started), "values": values}
+            {"root": str(base), "run": run, "owner": name_owner(owner), "values": values}
         )
     return run
 
@@ -525,7 +600,7 @@ def require_own_changes(record: dict, unfinished: bool) -> None:
         )
 
 
-def restore_login_item(record: dict, report: Report, unfinished: bool = False) -> None:
+def restore_login_item(record: dict, report: Report, unfinished: bool) -> None:
     """Put the recorded values back, and keep them on record until they are."""
     require_own_changes(record, unfinished)
     # The app's path goes last: while it is there, a retry knows whose item it is.
@@ -547,11 +622,12 @@ def restore_login_item(record: dict, report: Report, unfinished: bool = False) -
     write_login_record({**record, "values": None})
 
 
-def check_login_item(base: Path, run: object, report: Report, caller: int) -> None:
+def check_login_item(base: Path, run: object, report: Report) -> None:
     """The real login item is back, or the run fails.
 
     `run` comes from the scratch root, so it only selects: the values written
-    are the ones this script recorded itself.
+    are the ones this script recorded itself. A caller that the recorded owner
+    did not start can only settle an unfinished run.
     """
     if winreg is None:
         return
@@ -564,8 +640,10 @@ def check_login_item(base: Path, run: object, report: Report, caller: int) -> No
                     f"login item not checked: {login_item_store()} has no record of this run"
                 )
             elif record["values"] is not None:
-                require_released(record, caller)
-                restore_login_item(record, report)
+                pid, started = record["owner"]
+                own = lineage().get(pid) == started
+                require_released(record, own)
+                restore_login_item(record, report, unfinished=not own)
                 report.ok("login item is what it was before the run")
     except (HarnessError, OSError) as error:
         report.fail(f"login item not restored: {error}")
@@ -577,16 +655,20 @@ def check_login_item(base: Path, run: object, report: Report, caller: int) -> No
 
 
 def prepare(root: Path, report: Report, user_dirs: list[Path] | None = None,
-            owner: int | None = None) -> dict[str, object]:
+            owner: int | None = None, run_dir: Path | None = None) -> dict[str, object]:
     """Build the pristine root, plant the tripwires, write the manifest.
 
     `owner` is the process that lives as long as the run does; this one unless
-    told otherwise.
+    told otherwise. `run_dir`, which holds the root, is emptied first, but not
+    before this run owns everything that another one could still be using.
     """
     base = root.resolve()
-    for directory in env_dirs(base):
-        directory.mkdir(parents=True, exist_ok=True)
-    report.ok(f"created {len(env_dirs(base))} isolated directories under {base}")
+    owner = owner or os.getpid()
+    if run_dir is not None:
+        run_dir = run_dir.resolve()
+        if run_dir not in base.parents:
+            raise HarnessError(f"{run_dir} does not hold {base}, so it is not this run's to clear")
+        claim_run(run_dir, owner)
 
     candidates = real_user_dirs() if user_dirs is None else [Path(p) for p in user_dirs]
     sentinels = []
@@ -610,9 +692,19 @@ def prepare(root: Path, report: Report, user_dirs: list[Path] | None = None,
         "root": str(base),
         "env": isolation_env(base),
         "sentinels": sentinels,
-        "loginItemRun": record_login_item(base, report, owner or os.getpid()),
+        "loginItemRun": record_login_item(base, report, owner),
     }
-    (base / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    try:
+        if run_dir is not None and run_dir.exists():
+            shutil.rmtree(run_dir)
+        for directory in env_dirs(base):
+            directory.mkdir(parents=True, exist_ok=True)
+        (base / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        # No manifest, so no `--verify`: give the login item back now.
+        check_login_item(base, manifest["loginItemRun"], report)
+        raise
+    report.ok(f"created {len(env_dirs(base))} isolated directories under {base}")
     return manifest
 
 
@@ -751,13 +843,12 @@ def check_usage(root: Path, allow_unused: bool, report: Report) -> None:
         )
 
 
-def verify(root: Path, scans: list[Path], allow_unused: bool, report: Report,
-           owner: int | None = None) -> None:
+def verify(root: Path, scans: list[Path], allow_unused: bool, report: Report) -> None:
     base = root.resolve()
     manifest = load_manifest(base)
     sentinels = list(manifest.get("sentinels", []))
     report.head(f"verify {base}")
-    check_login_item(base, manifest.get("loginItemRun"), report, owner or os.getpid())
+    check_login_item(base, manifest.get("loginItemRun"), report)
     check_sentinels(sentinels, report)
     markers = [str(s["marker"]) for s in sentinels if s.get("marker")]
     scan_for_leaks(
@@ -1208,9 +1299,10 @@ def smoke(args: argparse.Namespace) -> int:
         # Also here, for a run that never reached `verify`. A live app can still
         # register itself, so then the record waits for the next `--prepare`.
         if launched and (app_proc is None or app_proc.poll() is None):
-            report.fail("login item not checked: the app may still be running")
+            unchecked = ", so the login item was not checked" if winreg is not None else ""
+            report.fail(f"the app may still be running{unchecked}")
         elif manifest is not None:
-            check_login_item(root, manifest["loginItemRun"], report, os.getpid())
+            check_login_item(root, manifest["loginItemRun"], report)
         if args.keep:
             report.note(f"kept scratch root {root}")
         else:
@@ -1349,10 +1441,12 @@ def self_test() -> int:
         report_known_folder_case(tmp / "knownfolders", report, failures)
         report_login_item_case(tmp / "loginitem", live, report, failures)
         report_ownership_case(tmp / "ownership", live, report, failures)
+        report_overlap_case(tmp / "overlap", live, report, failures)
         report_inherited_profile_case(tmp / "inherited", report, failures)
         report_interrupt_case(report, failures)
         report_state_case(report, failures)
 
+    report_process_case(report, failures)
     report_windows_case(report, failures)
 
     if failures:
@@ -1509,23 +1603,24 @@ class FakeRegistry:
 def synthetic_login_item(profile: Path):
     """Every prepare/verify inside sees a fake registry, never the real one.
 
-    Yields the live processes, pid to start time. Dropping this process from it
-    makes whatever it prepared the work of a run that has since been killed.
+    Yields the live processes, pid to start time and parent. Dropping this
+    process from it makes whatever it prepared the work of a run that has since
+    been killed.
     """
-    live = {os.getpid(): 1}
+    live = {os.getpid(): (1, 0)}
     with mock.patch.dict(
         globals(),
         winreg=FakeRegistry(),
         msvcrt=mock.Mock(),
         user_profile=lambda: profile,
-        process_start=live.get,
+        process_info=live.get,
         RELEASE_SECONDS=0,
     ):
         yield live
 
 
 def report_login_item_case(
-    root: Path, live: dict[int, int], report: Report, failures: list[str]
+    root: Path, live: dict[int, tuple[int, int]], report: Report, failures: list[str]
 ) -> None:
     """The real Windows login item must survive a release build's launch.
 
@@ -1557,7 +1652,7 @@ def report_login_item_case(
 
     def launch(before: dict, after_launch: dict, killed: bool = True) -> None:
         winreg.values = dict(before)
-        live[os.getpid()] = next(starts)
+        live[os.getpid()] = next(starts), 0
         prepare(root, Report(), [])
         if killed:
             live.clear()
@@ -1624,7 +1719,7 @@ def report_login_item_case(
     for label, chosen in (("moved", moved), ("removed", {}), ("disabled", disabled)):
         launch(original, chosen)
         kept = store.read_text(encoding="utf-8")
-        live[os.getpid()] = next(starts)
+        live[os.getpid()] = next(starts), 0
         try:
             prepare(root, Report(), [])
             wrong.append(f"login item {label} after an unfinished run: prepare went ahead")
@@ -1654,7 +1749,7 @@ def report_login_item_case(
 
 
 def report_ownership_case(
-    tmp: Path, live: dict[int, int], report: Report, failures: list[str]
+    tmp: Path, live: dict[int, tuple[int, int]], report: Report, failures: list[str]
 ) -> None:
     """One run owns the login item until it and its app are gone.
 
@@ -1700,7 +1795,7 @@ def report_ownership_case(
         if result.failures or winreg.values != original:
             wrong.append(f"{label}: {result.failures}, left {winreg.values}")
 
-    live[os.getpid()] = 1
+    live[owner] = 1, 0
     winreg.values = dict(original)
     prepare(first, Report(), [])
     # The app has not registered itself yet, so the values give nothing away.
@@ -1710,13 +1805,18 @@ def report_ownership_case(
     with mock.patch.object(os, "getpid", return_value=0):
         refused("verify by another process", lambda out: verify(first, [], True, out))
     refused("verify by another process that names the owner", impostor)
+    child = -1
+    live[child] = 0, owner  # older than the owner, so an earlier process had that pid
+    with mock.patch.object(os, "getpid", return_value=child):
+        refused("verify by a child of the pid's last user",
+                lambda out: verify(first, [], True, out))
 
     # A program that is running cannot be opened for writing, nor can a directory.
     app = first / "bin" / "rocm-app.exe"
     app.mkdir(parents=True)
     refused("verify before the app is gone", lambda out: verify(first, [], True, out))
     live.clear()
-    live[os.getpid()] = 2  # the same pid, used again by a later process
+    live[owner] = 2, 0  # the same pid, used again by a later process
     refused("killed run whose app lives on", lambda out: prepare(second, out, []))
     app.rmdir()
     msvcrt.locking.side_effect = OSError
@@ -1724,7 +1824,9 @@ def report_ownership_case(
     msvcrt.locking.side_effect = None
     try:
         prepare(second, Report(), [])
-        settled("killed run recovered", second)
+        live[child] = 3, owner  # how the WebdriverIO harness runs `--verify`
+        with mock.patch.object(os, "getpid", return_value=child):
+            settled("killed run recovered", second)
     except HarnessError as error:
         wrong.append(f"killed run not recovered: {error}")
 
@@ -1733,6 +1835,107 @@ def report_ownership_case(
         report.fail(f"login item ownership: {'; '.join(wrong)}")
     else:
         report.ok("login item ownership: held until the run and its app are gone")
+
+
+def report_overlap_case(
+    tmp: Path, live: dict[int, tuple[int, int]], report: Report, failures: list[str]
+) -> None:
+    """A second run with the same run id must not delete what the first one needs."""
+    run_dir = (tmp / "run").resolve()
+    root = run_dir / "state"
+    claim = run_dir.with_name("run.owner")
+    wrong = []
+
+    def held() -> dict[Path, bytes]:
+        return {path: path.read_bytes() for path in run_dir.rglob("*") if path.is_file()}
+
+    def refused(label: str) -> None:
+        before = held()
+        try:
+            prepare(root, Report(), [], run_dir=run_dir)
+            wrong.append(f"{label}: went ahead")
+        except HarnessError:
+            pass
+        if held() != before:
+            wrong.append(f"{label}: changed the first run's files")
+
+    live.clear()
+    live[os.getpid()] = 1, 0
+    live[-1] = 1, 0
+    winreg.values = {}
+    prepare(root, Report(), [], run_dir=run_dir)
+    staged = root / "bin" / "rocm-app.exe"
+    staged.parent.mkdir()
+    staged.write_bytes(b"staged")
+    with mock.patch.object(os, "getpid", return_value=-1):
+        refused("same root, both checks")
+        with mock.patch.dict(globals(), winreg=None):
+            refused("same root, without a login item")
+        claim.unlink()  # prepared by hand, without --clear
+        refused("same root, login item alone")
+        del live[os.getpid()]
+    live[os.getpid()] = 2, 0
+    prepare(root, Report(), [], run_dir=run_dir)
+    if [path.name for path in held()] != [MANIFEST_NAME]:
+        wrong.append(f"killed run: {sorted(held())} left after the next prepare")
+    try:
+        prepare(root, Report(), [], run_dir=tmp / "elsewhere")
+        wrong.append("a directory that does not hold the root was cleared")
+    except HarnessError:
+        pass
+    verify(root, [], True, Report())
+    try:
+        prepare(claim / "state", Report(), [])  # below a file
+        wrong.append("a root that cannot be created was prepared")
+    except OSError:
+        pass
+    if read_login_record()["values"] is not None:
+        wrong.append("a prepare that failed kept the login item")
+
+    if wrong:
+        failures.append("same-root overlap")
+        report.fail(f"same-root overlap: {'; '.join(wrong)}")
+    else:
+        report.ok("same-root overlap: refused before the first run's files are touched")
+
+
+def report_process_case(report: Report, failures: list[str]) -> None:
+    """Ownership between real processes, which the cases above stand in for.
+
+    Only the claim on a run directory: the login item here would be the real one.
+    """
+    code = (
+        "import pathlib, sys, fresh_user_smoke as smoke;"
+        "smoke.claim_run(pathlib.Path(sys.argv[1]), int(sys.argv[2]))"
+    )
+    wrong = []
+    with tempfile.TemporaryDirectory(prefix="rocm-process-case-", dir=_tmp_base()) as name:
+
+        def claim(label: str, owner: int, want: str) -> None:
+            result = subprocess.run(
+                [sys.executable, "-c", code, str(Path(name, "run")), str(owner)],
+                cwd=Path(__file__).resolve().parent, capture_output=True, text=True, check=False,
+            )
+            if bool(result.returncode) != bool(want) or want not in result.stderr:
+                wrong.append(f"{label}: exit {result.returncode}, {result.stderr.strip()[-300:]}")
+
+        stranger = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        try:
+            if process_info(stranger.pid) is None or stranger.pid in lineage():
+                wrong.append("a running child was not told from an ancestor")
+            claim("claim for an unrelated process", stranger.pid, "cannot own the run")
+        finally:
+            stranger.kill()
+            stranger.wait()
+        if process_info(stranger.pid) is not None:
+            wrong.append("a killed process still counts as running")
+        claim("claim for the process that started it", os.getpid(), "")
+        claim("second claim", os.getpid(), "is still going")
+    if wrong:
+        failures.append("process ownership")
+        report.fail(f"process ownership: {'; '.join(wrong)}")
+    else:
+        report.ok("process ownership: only an ancestor can own a run, and only one at a time")
 
 
 def report_inherited_profile_case(tmp: Path, report: Report, failures: list[str]) -> None:
@@ -1771,7 +1974,7 @@ def report_inherited_profile_case(tmp: Path, report: Report, failures: list[str]
         mock.patch.dict(sys.modules, {spec.name: inner}),
     ):
         spec.loader.exec_module(inner)
-        for name in ("winreg", "msvcrt", "user_profile", "process_start", "RELEASE_SECONDS"):
+        for name in ("winreg", "msvcrt", "user_profile", "process_info", "RELEASE_SECONDS"):
             setattr(inner, name, globals()[name])
         text = plant(other, "a")
         manifest = inner.prepare(root, inner.Report(), [])
@@ -1791,7 +1994,7 @@ def report_inherited_profile_case(tmp: Path, report: Report, failures: list[str]
 def report_windows_case(report: Report, failures: list[str]) -> None:
     """The questions put to Windows itself, which every other case answers for it."""
     if os.name != "nt":
-        report.note("account profile, process and lock checks need Windows")
+        report.note("account profile, running program and lock checks need Windows")
         return
     wrong = []
     profile = user_profile()
@@ -1807,13 +2010,15 @@ def report_windows_case(report: Report, failures: list[str]) -> None:
             wrong.append("a program that never ran counts as running")
         proc = subprocess.Popen([program, "-n", "60", "127.0.0.1"], stdout=subprocess.DEVNULL)
         try:
-            started = process_start(proc.pid)
-            if not started or process_start(proc.pid) != started or not app_running(root):
-                wrong.append(f"a running program was not recognised (started {started})")
+            info = process_info(proc.pid)
+            if not info or process_info(proc.pid) != info or info[1] != os.getpid():
+                wrong.append(f"a running program was not recognised ({info})")
+            if not app_running(root):
+                wrong.append("a running program's file does not count as running")
         finally:
             proc.kill()
             proc.wait()
-        if process_start(proc.pid) is not None or not wait_for(lambda: not app_running(root)):
+        if process_info(proc.pid) is not None or not wait_for(lambda: not app_running(root)):
             wrong.append("a killed program still counts as running")
         with (
             mock.patch.dict(globals(), user_profile=lambda: root, RELEASE_SECONDS=0),
@@ -1903,8 +2108,12 @@ def main() -> int:
     mode.add_argument("--self-test", action="store_true",
                       help="exercise these checks against synthetic trees; no app, no display")
     parser.add_argument("--owner", type=int, metavar="PID",
-                        help="with --prepare and --verify: the process that lives as long as the "
-                             "run does. Windows needs it, to keep other runs off the login item")
+                        help="with --prepare: the process that started this one and lives as long "
+                             "as the run does. Until it exits, only processes it started can "
+                             "--verify. Needed on Windows and with --clear")
+    parser.add_argument("--clear", type=Path, metavar="DIR",
+                        help="with --prepare: empty DIR, which holds ROOT, once it is certain "
+                             "that no other run is using it")
     parser.add_argument("--scan", type=Path, action="append", default=[], metavar="DIR",
                         help="also scan DIR for leaked markers; repeatable")
     parser.add_argument("--allow-unused", action="store_true",
@@ -1933,19 +2142,19 @@ def main() -> int:
             sys.stdout.write("\n")
             return 0
         if args.prepare is not None:
-            if winreg is not None and not args.owner:
+            if (winreg is not None or args.clear) and not args.owner:
                 # This process is about to exit, so it cannot stand for the run.
                 raise HarnessError("--prepare needs --owner PID here, e.g. --owner $PID")
             report = Report()
             report.head(f"prepare {args.prepare.resolve()}")
-            manifest = prepare(args.prepare, report, owner=args.owner)
+            manifest = prepare(args.prepare, report, owner=args.owner, run_dir=args.clear)
             report.emit(sys.stderr)
             json.dump(manifest, sys.stdout, indent=2)
             sys.stdout.write("\n")
             return 0
         if args.verify is not None:
             report = Report()
-            verify(args.verify, args.scan, args.allow_unused, report, args.owner)
+            verify(args.verify, args.scan, args.allow_unused, report)
             report.head(
                 f"{len(report.failures)} violation(s)" if report.failures else "isolation held"
             )

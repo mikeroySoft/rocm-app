@@ -108,16 +108,19 @@ function python(): string {
 /**
  * Ask `fresh_user_smoke.py` for the isolated roots and plant the sentinels.
  *
- * This process owns the run until `verifyIsolation`: on Windows that keeps a
- * second run off the real login item.
+ * It also empties `root`, the run directory, because only it can tell whether
+ * another run is still using that. This process owns the run until it exits: a
+ * second run with the same id, or on Windows any second run, is refused.
  */
-export function prepareIsolation(stateRoot: string): Record<string, string> {
+export function prepareIsolation(root: string, stateRoot: string): Record<string, string> {
   const result = spawnSync(
     python(),
     [
       join(REPO, "scripts", "fresh_user_smoke.py"),
       "--prepare",
       stateRoot,
+      "--clear",
+      root,
       "--owner",
       String(process.pid),
     ],
@@ -143,8 +146,6 @@ export function verifyIsolation(stateRoot: string, scan: readonly string[]): str
     join(REPO, "scripts", "fresh_user_smoke.py"),
     "--verify",
     stateRoot,
-    "--owner",
-    String(process.pid),
     "--allow-unused",
   ];
   for (const dir of scan) {
