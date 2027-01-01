@@ -46,8 +46,7 @@ import fresh_user_smoke as smoke
 
 REPO = Path(__file__).resolve().parent.parent
 CONFIG = "tests/e2e/wdio.selftest.conf.ts"
-#: New every time, so nothing another run left behind can pass for this run's
-#: proof, and no other run's directory is ever in the way.
+#: New every time, so another run's directory is hardly ever in the way.
 RUN_ID = f"selftest-{secrets.token_hex(4)}"
 
 #: Mirrors `RETRY_BOUND` in `tests/e2e/wdio.selftest.conf.ts`. Restated here
@@ -109,6 +108,9 @@ def run_suite(report: Report) -> tuple[int, str]:
     """Run the always-failing spec and hand back its exit code and output."""
     env = dict(os.environ)
     env["ROCM_E2E_RUN_ID"] = RUN_ID
+    # The run is this process's, not wdio's, so that no other run can take the
+    # directory until this one has judged and cleared it.
+    env["ROCM_E2E_OWNER"] = str(os.getpid())
     # `tauri build` and friends set CI=1, which the Tauri CLI rejects; nothing
     # here needs it, and inheriting it only creates a confusing failure.
     env.pop("CI", None)
@@ -322,12 +324,15 @@ def main() -> int:
     code, output = run_suite(report)
     attempts = 0
     try:
-        # wdio's claim ended when it exited. Without a new one another run could
-        # take the directory while this one reads and deletes it.
-        smoke.claim_run(root, os.getpid())
+        owner = smoke.load_manifest(root / "state").get("owner")
     except smoke.HarnessError as error:
-        report.fail(f"the run directory is not this run's any more: {error}")
+        report.fail(f"wdio prepared no run directory: {error}")
     else:
+        # wdio may have failed before it got the directory, and then everything
+        # in it is another run's, even if that one has finished.
+        ours = owner == list(smoke.name_owner(os.getpid()))
+        report.check(ours, f"the run directory was prepared for this run (owner {owner})")
+    if not report.failures:
         attempts = check_outcome(report, root, code)
         check_artifacts(report, root)
 

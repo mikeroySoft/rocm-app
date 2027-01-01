@@ -109,8 +109,10 @@ function python(): string {
  * Ask `fresh_user_smoke.py` for the isolated roots and plant the sentinels.
  *
  * It also empties `root`, the run directory, because only it can tell whether
- * another run is still using that. This process owns the run until it exits: a
- * second run with the same id, or on Windows any second run, is refused.
+ * another run is still using that. The run has an owner until that process
+ * exits: a second run with the same id, or on Windows any second run, is
+ * refused. The owner is this process, or the one that started it and named
+ * itself in `ROCM_E2E_OWNER` because it still needs the directory afterwards.
  */
 export function prepareIsolation(root: string, stateRoot: string): Record<string, string> {
   const result = spawnSync(
@@ -122,7 +124,7 @@ export function prepareIsolation(root: string, stateRoot: string): Record<string
       "--clear",
       root,
       "--owner",
-      String(process.pid),
+      process.env["ROCM_E2E_OWNER"] ?? String(process.pid),
     ],
     { cwd: REPO, encoding: "utf8" },
   );

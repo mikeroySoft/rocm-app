@@ -422,10 +422,11 @@ def file_lock(path: Path):
                 msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def claim_run(run_dir: Path, owner: int) -> None:
+def claim_run(run_dir: Path, owner: int) -> tuple[int, int]:
     """Take `run_dir` for the process `owner` until it exits, or refuse.
 
     The claim is beside the directory, which its new owner is about to empty.
+    Returns that owner, pid and start time.
     """
     claim = run_dir.with_name(f"{run_dir.name}.owner")
     with file_lock(run_dir.with_name(f"{run_dir.name}.lock")):
@@ -433,7 +434,9 @@ def claim_run(run_dir: Path, owner: int) -> None:
             previous = json.loads(claim.read_text(encoding="utf-8"))
             if still_running(previous):
                 raise HarnessError(f"the run in {run_dir} is still going (process {previous[0]})")
-        claim.write_text(json.dumps(name_owner(owner)), encoding="utf-8")
+        named = name_owner(owner)
+        claim.write_text(json.dumps(named), encoding="utf-8")
+    return named
 
 
 # --------------------------------------------------------------------------
@@ -672,15 +675,20 @@ def prepare(root: Path, report: Report, user_dirs: list[Path] | None = None,
     """
     base = root.resolve()
     owner = owner or os.getpid()
+    claimed = None
     if run_dir is not None:
+        # Compared as written: resolved first, a link between the two would not show.
+        written, run_dir = Path(os.path.abspath(root)), Path(os.path.abspath(run_dir))
+        if run_dir not in written.parents:
+            raise HarnessError(f"{run_dir} does not hold {root}, so it is not this run's to clear")
+        inside = written.relative_to(run_dir)
         run_dir = run_dir.parent.resolve() / run_dir.name
-        if run_dir.resolve() != run_dir:
-            raise HarnessError(f"{run_dir} is a link, and what it points to is not ours to clear")
-        if run_dir not in base.parents:
-            raise HarnessError(f"{run_dir} does not hold {base}, so it is not this run's to clear")
+        for path in (run_dir, run_dir / inside):
+            if path.resolve() != path:
+                raise HarnessError(f"{path} leads through a link to {path.resolve()}; remove it")
         if winreg is not None:
             require_trusted_store(run_dir)
-        claim_run(run_dir, owner)
+        claimed = claim_run(run_dir, owner)
 
     candidates = real_user_dirs() if user_dirs is None else [Path(p) for p in user_dirs]
     sentinels = []
@@ -705,6 +713,8 @@ def prepare(root: Path, report: Report, user_dirs: list[Path] | None = None,
         "env": isolation_env(base),
         "sentinels": sentinels,
         "loginItemRun": record_login_item(base, report, owner),
+        # Written once the directory is empty, so what is found beside it is this owner's.
+        "owner": claimed,
     }
     try:
         if run_dir is not None and run_dir.exists():

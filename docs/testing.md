@@ -109,8 +109,14 @@ because a debug build removes it.
 The harness also passes `--clear DIR`, on every platform: `--prepare` empties the
 run directory itself, after it has made sure that no other run is using it. A
 second run with the same `ROCM_E2E_RUN_ID` is refused and the first keeps its
-files. The claim is `test-results/e2e/<runId>.owner`. A `DIR` that is a symlink
-or junction, or that holds the login item record, is refused too.
+files. The claim is `test-results/e2e/<runId>.owner`. A `DIR` that holds the login
+item record is refused too, and so is a symlink or junction, whether it is `DIR`
+itself or lies between `DIR` and the scratch root.
+
+`npm run test:e2e:fixture` judges and deletes its run directory after wdio has
+exited, so it owns the run itself: it passes its pid in `ROCM_E2E_OWNER`, and the
+harness hands that to `--owner`. The manifest names the owner it was written for,
+and a directory prepared for another one is neither judged nor deleted.
 
 ## Test layers
 
