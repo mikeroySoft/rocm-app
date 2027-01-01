@@ -1036,7 +1036,10 @@ def self_test() -> int:
         simulate_app_write(root)
         return root, list(manifest["sentinels"]), artifacts
 
-    with tempfile.TemporaryDirectory(prefix="rocm-fresh-user-selftest-", dir=_tmp_base()) as name:
+    with (
+        tempfile.TemporaryDirectory(prefix="rocm-fresh-user-selftest-", dir=_tmp_base()) as name,
+        synthetic_login_item(),
+    ):
         tmp = Path(name)
 
         root, _sentinels, artifacts = prepared(tmp, "clean")
@@ -1217,8 +1220,9 @@ class FakeRegistry:
     HKEY_CURRENT_USER = KEY_SET_VALUE = 0
     REG_SZ, REG_BINARY = 1, 3
 
-    def __init__(self, values: dict[str, tuple[object, int]]) -> None:
-        self.values = dict(values)
+    def __init__(self) -> None:
+        self.values: dict[str, tuple[object, int]] = {}
+        self.locked = False
 
     @contextlib.contextmanager
     def OpenKey(self, _hive, subkey, _reserved=0, _access=0):
@@ -1230,10 +1234,28 @@ class FakeRegistry:
         return self.values[key]
 
     def SetValueEx(self, key, _name, _reserved, kind, value):
+        self._require_unlocked(key)
         self.values[key] = (value, kind)
 
     def DeleteValue(self, key, _name):
+        self._require_unlocked(key)
         del self.values[key]
+
+    def _require_unlocked(self, key):
+        if self.locked:
+            raise PermissionError(key)
+
+
+@contextlib.contextmanager
+def synthetic_login_item():
+    """Every prepare/verify inside sees a fake registry, never the real one."""
+    global winreg
+    real = winreg
+    winreg = FakeRegistry()
+    try:
+        yield
+    finally:
+        winreg = real
 
 
 def report_login_item_case(root: Path, report: Report, failures: list[str]) -> None:
@@ -1242,7 +1264,6 @@ def report_login_item_case(root: Path, report: Report, failures: list[str]) -> N
     `HKCU` does not follow `USERPROFILE`, and a release build turns autostart
     on, so the app under test registers its scratch copy for the real user.
     """
-    global winreg
     run = r"Software\Microsoft\Windows\CurrentVersion\Run"
     approved = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
     installed = (r"C:\Apps\rocm-app.exe --hidden", FakeRegistry.REG_SZ)
@@ -1259,22 +1280,56 @@ def report_login_item_case(root: Path, report: Report, failures: list[str]) -> N
         ),
     }
     wrong = []
-    real = winreg
-    try:
-        for label, (before, after_launch) in cases.items():
-            winreg = FakeRegistry(before)
-            prepare(root, Report(), [])
-            winreg.values = dict(after_launch)
-            verify(root, [], True, Report())
-            if winreg.values != before:
-                wrong.append(f"{label}: left {winreg.values}")
-            # A second verify, after the user changed the setting themselves.
-            winreg.values = {run: installed}
-            verify(root, [], True, Report())
-            if winreg.values != {run: installed}:
-                wrong.append(f"{label}: a later verify undid the user's change")
-    finally:
-        winreg = real
+
+    def launch(before: dict, after_launch: dict) -> None:
+        winreg.values = dict(before)
+        prepare(root, Report(), [])
+        winreg.values = dict(after_launch)
+
+    def expect(label: str, target: Path, want: dict, passes: bool = True) -> None:
+        result = Report()
+        try:
+            verify(target, [], True, result)
+        except (HarnessError, OSError) as error:
+            result.fail(str(error))
+        if winreg.values != want:
+            wrong.append(f"{label}: left {winreg.values}")
+        if passes == bool(result.failures):
+            wrong.append(f"{label}: verify {'failed' if passes else 'passed'} {result.failures}")
+
+    for label, (before, after_launch) in cases.items():
+        launch(before, after_launch)
+        expect(label, root, before)
+        winreg.values = {run: installed}
+        expect(f"{label}, then changed by the user", root, {run: installed})
+
+    original = {run: installed}
+
+    # Killed before verify, then run again. WebdriverIO deletes the old root
+    # first, and what is registered by now is the first run's scratch copy.
+    launch(original, scratch)
+    shutil.rmtree(root)
+    launch(winreg.values, scratch)
+    expect("interrupted, then rerun", root, original)
+
+    # The scratch root is not trusted to say what goes into the registry.
+    launch(original, original)
+    planted = {run: (r"C:\planted.exe", FakeRegistry.REG_SZ), r"Software\Planted": installed}
+    (root / "login-item.txt").write_text(repr(planted), encoding="utf-8")
+    expect("record planted in the scratch root", root, original)
+
+    launch(original, scratch)
+    copied = root.with_name("copied")
+    shutil.copytree(root, copied)
+    expect("copy of a prepared root", copied, scratch, passes=False)
+    expect("the root that was copied", root, original)
+
+    launch(original, scratch)
+    winreg.locked = True
+    expect("registry refused the restore", root, scratch, passes=False)
+    winreg.locked = False
+    expect("restore retried", root, original)
+
     if wrong:
         failures.append("login item")
         report.fail(f"login item: {'; '.join(wrong)}")

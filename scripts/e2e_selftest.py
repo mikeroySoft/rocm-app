@@ -29,12 +29,15 @@ Run it from the repository root: `npm run test:e2e:fixture`.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -128,6 +131,17 @@ def artifact_dirs(root: Path) -> list[Path]:
     return sorted(path for path in artifacts.iterdir() if path.is_dir())
 
 
+def check_outcome(report: Report, root: Path, code: int) -> int:
+    """Judge the intentionally failing run; returns the attempts it made."""
+    report.check(code != 0, "a repeated functional failure is still a failure after every retry")
+    attempts = count_attempts(root)
+    report.check(
+        attempts == EXPECTED_ATTEMPTS,
+        f"the spec ran {attempts} time(s); the bound allows exactly {EXPECTED_ATTEMPTS}",
+    )
+    return attempts
+
+
 def check_artifacts(report: Report, root: Path) -> None:
     dirs = artifact_dirs(root)
     if not report.check(bool(dirs), f"a failure artifact directory exists under {root / 'artifacts'}"):
@@ -167,13 +181,21 @@ def self_test(report: Report) -> int:
     """Exercise this script's own reasoning with no wdio and no app."""
     print("e2e self-test (dry)")
     cases = [
-        ("a red run with the bound reached is correct", 1, EXPECTED_ATTEMPTS, True),
-        ("a green run means retries hid the failure", 0, EXPECTED_ATTEMPTS, False),
-        ("too few attempts means retries never ran", 1, 1, False),
-        ("too many attempts means the bound leaks", 1, EXPECTED_ATTEMPTS + 1, False),
+        ("a red run with the bound reached is correct", 1, EXPECTED_ATTEMPTS, True, True),
+        ("a green run means retries hid the failure", 0, EXPECTED_ATTEMPTS, True, False),
+        ("too few attempts means retries never ran", 1, 1, True, False),
+        ("too many attempts means the bound leaks", 1, EXPECTED_ATTEMPTS + 1, True, False),
+        ("a red run whose isolation check failed", 1, EXPECTED_ATTEMPTS, False, False),
     ]
-    for label, code, attempts, expected in cases:
-        verdict = code != 0 and attempts == EXPECTED_ATTEMPTS
+    for label, code, attempts, isolated, expected in cases:
+        outcome = Report()
+        with tempfile.TemporaryDirectory() as name, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(name)
+            (root / "attempts.log").write_text("attempt\n" * attempts)
+            if isolated:
+                (root / "isolation-verify.txt").write_text("isolation held\n")
+            check_outcome(outcome, root, code)
+        verdict = not outcome.failures
         report.check(verdict == expected, f"{label}: {'accepted' if verdict else 'rejected'}")
     report.check(
         SENTINEL.search("x ROCM-E2E-SENTINEL-0123abcd y") is not None,
@@ -209,13 +231,7 @@ def main() -> int:
     print(f"e2e harness self-test  (config {CONFIG}, retry bound {RETRY_BOUND})")
 
     code, output = run_suite(report)
-    report.check(code != 0, "a repeated functional failure is still a failure after every retry")
-
-    attempts = count_attempts(root)
-    report.check(
-        attempts == EXPECTED_ATTEMPTS,
-        f"the spec ran {attempts} time(s); the bound allows exactly {EXPECTED_ATTEMPTS}",
-    )
+    attempts = check_outcome(report, root, code)
     check_artifacts(report, root)
 
     if report.failures:
