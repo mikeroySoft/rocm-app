@@ -209,14 +209,28 @@ def self_test(report: Report) -> int:
             check_outcome(outcome, root, code)
         verdict = not outcome.failures
         report.check(verdict == expected, f"{label}: {'accepted' if verdict else 'rejected'}")
-    report.check(
-        directory_after_main(taken=True) == (False, True),
-        "a directory another run has taken is neither this run's proof nor cleared",
-    )
-    report.check(
-        directory_after_main(taken=False) == (True, False),
-        "a passing run clears its own directory",
-    )
+    # Every run here has the same id. Each case says which of them got hold of
+    # the directory, whether this script passed, and whose files it left behind.
+    for label, runs, expected in (
+        ("a passing run clears its own directory", ["own"], (["own"], True, None)),
+        (
+            "another run cannot take the directory between wdio's exit and the verdict",
+            ["own", "other"],
+            (["own"], True, None),
+        ),
+        (
+            "a finished run that came first is neither this run's proof nor cleared",
+            ["other"],
+            (["other"], False, "other"),
+        ),
+        (
+            "a live run that came first is neither this run's proof nor cleared",
+            ["live", "own"],
+            (["live"], False, "live"),
+        ),
+    ):
+        actual = directory_after_main(runs)
+        report.check(actual == expected, f"{label}: {actual}")
     report.check(
         SENTINEL.search("x ROCM-E2E-SENTINEL-0123abcd y") is not None,
         "the sentinel pattern matches a real marker",
@@ -228,36 +242,61 @@ def self_test(report: Report) -> int:
     return report.finish()
 
 
-def directory_after_main(taken: bool) -> tuple[bool, bool]:
-    """Whether a run passes, and whether its directory is still whole after it.
+def directory_after_main(runs: list[str]) -> tuple[list[str], bool, str | None]:
+    """What `main` makes of its run directory after `runs` have wanted it.
 
-    The directory holds everything a passing run leaves. When it is `taken`,
-    another live run got hold of it, under the same run id, the moment wdio
-    exited: it must not vouch for this run, and that one still needs it.
+    Each run is a wdio process that prepares the directory the way `harness.ts`
+    does, leaves everything a passing run leaves, and exits. Only "own" was
+    started by this script, and only "live" does not exit.
     """
-    with tempfile.TemporaryDirectory() as name:
-        root = Path(name) / "test-results" / "e2e" / RUN_ID
-        kept = root / "artifacts" / "kept"
-        kept.mkdir(parents=True)
-        for artifact in REQUIRED_ARTIFACTS:
-            (kept / artifact).write_text("x" * 2048)
-        (root / "attempts.log").write_text("attempt\n" * EXPECTED_ATTEMPTS)
-        (root / ISOLATION_PROOF).write_text("isolation held\n")
-        held = sorted(root.parent.rglob("*"))
+    with (
+        tempfile.TemporaryDirectory() as name,
+        smoke.synthetic_login_item(Path(name) / "profile") as live,
+    ):
+        root = Path(name).resolve() / "test-results" / "e2e" / RUN_ID
+        entered: list[str] = []
+        left: dict[Path, bytes] = {}
 
-        def suite(_report: Report) -> tuple[int, str]:
-            if taken:
-                smoke.claim_run(root, os.getpid())
-                held[:] = sorted(root.parent.rglob("*"))
-            return 1, ""
+        def held() -> dict[Path, bytes]:
+            return {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+        def run(who: str, pid: int, parent: int, owner: int) -> None:
+            live[pid] = 2, parent
+            try:
+                with mock.patch.object(os, "getpid", return_value=pid):
+                    smoke.prepare(root / "state", smoke.Report(), [], owner=owner, run_dir=root)
+            except smoke.HarnessError:
+                return
+            finally:
+                if who != "live":
+                    del live[pid]
+            entered.append(who)
+            kept = root / "artifacts" / "kept"
+            kept.mkdir(parents=True)
+            for artifact in REQUIRED_ARTIFACTS:
+                (kept / artifact).write_text(who * 2048)
+            (root / "attempts.log").write_text("attempt\n" * EXPECTED_ATTEMPTS)
+            (root / ISOLATION_PROOF).write_text("isolation held\n")
+            left.clear()
+            left.update(held())
+
+        def wdio(_command, env, **_kwargs) -> subprocess.CompletedProcess:
+            for pid, who in enumerate(runs, start=-len(runs)):
+                if who == "own":
+                    run(who, pid, os.getpid(), int(env.get("ROCM_E2E_OWNER", pid)))
+                else:
+                    run(who, pid, 0, pid)
+            return subprocess.CompletedProcess([], 1, "", "")
 
         with (
-            mock.patch.dict(globals(), REPO=Path(name), run_suite=suite),
+            mock.patch.dict(globals(), REPO=Path(name).resolve()),
+            mock.patch.object(subprocess, "run", wdio),
             mock.patch.object(sys, "argv", ["e2e_selftest.py"]),
             contextlib.redirect_stdout(io.StringIO()),
         ):
             passed = main() == 0
-        return passed, root.is_dir() and sorted(root.parent.rglob("*")) == held
+        intact = bool(left) and held() == left
+        return entered, passed, entered[-1] if intact else None
 
 
 def main() -> int:

@@ -1916,8 +1916,11 @@ def report_overlap_case(
     if read_login_record()["values"] is not None:
         wrong.append("a prepare that failed kept the login item")
 
+    def paths(run_dir: Path) -> dict[Path, Path]:
+        return {path: path.resolve() for path in run_dir.rglob("*")}
+
     def spared(label: str, run_dir: Path, kept: Path) -> None:
-        before = kept.read_bytes()
+        before, tree = kept.read_bytes(), paths(run_dir)
         try:
             prepare(run_dir / "state", Report(), [], run_dir=run_dir)
             wrong.append(f"{label}: went ahead")
@@ -1925,19 +1928,27 @@ def report_overlap_case(
             pass
         if not kept.is_file() or kept.read_bytes() != before:
             wrong.append(f"{label}: {kept.name} is gone or changed")
+        if paths(run_dir) != tree:
+            wrong.append(f"{label}: the directory was changed")
         if run_dir.with_name(f"{run_dir.name}.owner").exists():
             wrong.append(f"{label}: claimed the directory")
 
-    unrelated = tmp / "unrelated"
-    unrelated.mkdir()
-    (unrelated / "keep.txt").write_text("keep\n", encoding="utf-8")
-    link = tmp / "link"
-    if os.name == "nt":  # a junction, which needs no privilege
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(unrelated)],
-                       stdout=subprocess.DEVNULL, check=True)
-    else:
-        link.symlink_to(unrelated)
-    spared("run directory that is a link", link, unrelated / "keep.txt")
+    def linked(link: Path, target: Path) -> Path:
+        """Point `link` at a new directory `target`; returns a file in that."""
+        target.mkdir(parents=True)
+        kept = target / "keep.txt"
+        kept.write_text("keep\n", encoding="utf-8")
+        if os.name == "nt":  # a junction, which needs no privilege
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                           stdout=subprocess.DEVNULL, check=True)
+        else:
+            link.symlink_to(target)
+        return kept
+
+    link, redirected = tmp / "link", tmp / "redirected"
+    spared("run directory that is a link", link, linked(link, tmp / "unrelated"))
+    spared("root that is a link within the run directory", redirected,
+           linked(redirected / "state", redirected / "old"))
     spared("run directory that holds the recovery store", user_profile(), login_item_store())
 
     if wrong:
