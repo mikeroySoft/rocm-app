@@ -58,6 +58,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from unittest import mock
 
 try:
     import winreg
@@ -1159,6 +1160,7 @@ def self_test() -> int:
         report_env_case(tmp / "envcase", report, failures)
         report_known_folder_case(tmp / "knownfolders", report, failures)
         report_login_item_case(tmp / "loginitem", report, failures)
+        report_interrupt_case(report, failures)
         report_state_case(report, failures)
 
     if failures:
@@ -1284,7 +1286,7 @@ class FakeRegistry:
 
     def __init__(self) -> None:
         self.values: dict[str, tuple[object, int]] = {}
-        self.locked = False
+        self.locked: set[str] = set()
 
     @contextlib.contextmanager
     def OpenKey(self, _hive, subkey, _reserved=0, _access=0):
@@ -1304,7 +1306,7 @@ class FakeRegistry:
         del self.values[key]
 
     def _require_unlocked(self, key):
-        if self.locked:
+        if key in self.locked:
             raise PermissionError(key)
 
 
@@ -1326,16 +1328,21 @@ def report_login_item_case(root: Path, report: Report, failures: list[str]) -> N
     `HKCU` does not follow `USERPROFILE`, and a release build turns autostart
     on, so the app under test registers its scratch copy for the real user.
     """
+    global LOGIN_ITEM_STORE
     run = r"Software\Microsoft\Windows\CurrentVersion\Run"
     approved = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
     installed = (r"C:\Apps\rocm-app.exe --hidden", FakeRegistry.REG_SZ)
     scratch = {
-        run: (r"C:\scratch\rocm-app.exe --hidden", FakeRegistry.REG_SZ),
+        run: (f"{root.resolve() / 'bin' / 'rocm-app.exe'} --hidden", FakeRegistry.REG_SZ),
         approved: (b"\x02" + bytes(11), FakeRegistry.REG_BINARY),
     }
     cases = {
         "never registered": ({}, scratch),
-        "enabled": ({run: installed, approved: scratch[approved]}, {}),
+        # What a debug build does: it turns autostart off, which deletes one value.
+        "enabled": (
+            {run: installed, approved: scratch[approved]},
+            {approved: scratch[approved]},
+        ),
         "disabled in Task Manager": (
             {run: installed, approved: (b"\x03" + bytes(range(11)), FakeRegistry.REG_BINARY)},
             scratch,
@@ -1387,10 +1394,40 @@ def report_login_item_case(root: Path, report: Report, failures: list[str]) -> N
     expect("the root that was copied", root, original)
 
     launch(original, scratch)
-    winreg.locked = True
-    expect("registry refused the restore", root, scratch, passes=False)
-    winreg.locked = False
+    winreg.locked = {run}
+    expect("registry refused the restore", root, {run: scratch[run]}, passes=False)
+    winreg.locked = set()
     expect("restore retried", root, original)
+
+    # `--verify` run inside the isolation environment finds its store in the
+    # scratch root, where the app under test could have written anything.
+    launch(original, scratch)
+    trusted = LOGIN_ITEM_STORE
+    forged = ast.literal_eval(trusted.read_text(encoding="utf-8"))
+    forged["values"][run] = planted[run]
+    LOGIN_ITEM_STORE = root / "home" / "login-item.txt"
+    LOGIN_ITEM_STORE.write_text(repr(forged), encoding="utf-8")
+    expect("store inside the scratch root", root, scratch, passes=False)
+    LOGIN_ITEM_STORE = trusted
+    expect("store outside it again", root, original)
+
+    # What the user did after an unfinished run is not that run's to undo.
+    moved = {run: (r"D:\Apps\rocm-app.exe --hidden", FakeRegistry.REG_SZ)}
+    disabled = {**scratch, approved: (b"\x03" + bytes(range(11)), FakeRegistry.REG_BINARY)}
+    for label, chosen in (("moved", moved), ("removed", {}), ("disabled", disabled)):
+        launch(original, chosen)
+        kept = LOGIN_ITEM_STORE.read_text(encoding="utf-8")
+        try:
+            prepare(root, Report(), [])
+            wrong.append(f"login item {label} after an unfinished run: prepare went ahead")
+        except HarnessError:
+            pass
+        if winreg.values != chosen or LOGIN_ITEM_STORE.read_text(encoding="utf-8") != kept:
+            wrong.append(f"login item {label} after an unfinished run: left {winreg.values}")
+        if chosen:
+            expect(f"login item {label}, then verified", root, chosen, passes=False)
+        winreg.values = dict(scratch)
+        expect(f"login item {label}, then back to the run's", root, original)
 
     launch(original, scratch)
     record = LOGIN_ITEM_STORE.read_text(encoding="utf-8")
@@ -1406,6 +1443,61 @@ def report_login_item_case(root: Path, report: Report, failures: list[str]) -> N
         report.fail(f"login item: {'; '.join(wrong)}")
     else:
         report.ok("login item: registry values restored, original absence included")
+
+
+def report_interrupt_case(report: Report, failures: list[str]) -> None:
+    """Ctrl-C while the app starts must not settle the record under a live app.
+
+    The app registers itself whenever it gets that far, so the login item is
+    only back for good once the process is gone.
+    """
+    run = LOGIN_ITEM_KEYS[0]
+    original = {run: (r"C:\Apps\rocm-app.exe --hidden", FakeRegistry.REG_SZ)}
+    wrong = []
+    for label, stoppable in (("stopped", True), ("will not stop", False)):
+        winreg.values = dict(original)
+        roots: list[Path] = []
+        app = mock.Mock(returncode=None)
+        app.poll.side_effect = KeyboardInterrupt
+
+        def stage(root: Path, *_args, **_kwargs) -> Path:
+            roots.append(root.resolve())
+            return root / "bin" / "rocm-app.exe"
+
+        def stop(proc) -> None:
+            if proc is app:
+                registered = f"{roots[0] / 'bin' / 'rocm-app.exe'} --hidden"
+                winreg.values[run] = (registered, FakeRegistry.REG_SZ)
+                app.poll.side_effect = None
+                app.poll.return_value = 1 if stoppable else None
+
+        args = argparse.Namespace(
+            real_gpu_read_only=False, app=Path(), fixture_cli=Path(), xvfb="never",
+            timeout=5.0, scan=[], allow_unused=True, keep=False,
+        )
+        with (
+            mock.patch.multiple(
+                sys.modules[__name__],
+                real_user_dirs=lambda: [],
+                stage_binaries=stage,
+                ensure_display=lambda *_args: None,
+                private_bus_prefix=lambda *_args: [],
+                stop_process=stop,
+            ),
+            mock.patch.object(subprocess, "Popen", return_value=app),
+            contextlib.suppress(KeyboardInterrupt),
+        ):
+            smoke(args)
+        if app.poll.side_effect is not None:
+            wrong.append(f"{label}: the app was left running")
+        settled = read_login_record()["values"] is None
+        if settled != stoppable or (winreg.values == original) != stoppable:
+            wrong.append(f"{label}: settled={settled}, left {winreg.values}")
+    if wrong:
+        failures.append("interrupted startup")
+        report.fail(f"interrupted startup: {'; '.join(wrong)}")
+    else:
+        report.ok("interrupted startup: login item settled only after the app is gone")
 
 
 # --------------------------------------------------------------------------

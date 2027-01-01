@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 CONFIG = "tests/e2e/wdio.selftest.conf.ts"
@@ -204,6 +205,9 @@ def self_test(report: Report) -> int:
         verdict = not outcome.failures
         report.check(verdict == expected, f"{label}: {'accepted' if verdict else 'rejected'}")
     report.check(
+        stale_run_is_refused(), "an earlier run's directory that cannot be cleared is refused"
+    )
+    report.check(
         SENTINEL.search("x ROCM-E2E-SENTINEL-0123abcd y") is not None,
         "the sentinel pattern matches a real marker",
     )
@@ -212,6 +216,25 @@ def self_test(report: Report) -> int:
         "the sentinel pattern does not match ordinary text",
     )
     return report.finish()
+
+
+def stale_run_is_refused() -> bool:
+    """A kept run's proof must not vouch for a run that died before its own."""
+    with tempfile.TemporaryDirectory() as name:
+        root = Path(name) / "test-results" / "e2e" / RUN_ID
+        kept = root / "artifacts" / "kept"
+        kept.mkdir(parents=True)
+        for artifact in REQUIRED_ARTIFACTS:
+            (kept / artifact).write_text("x" * 2048)
+        (root / "attempts.log").write_text("attempt\n" * EXPECTED_ATTEMPTS)
+        (root / ISOLATION_PROOF).write_text("isolation held\n")
+        with (
+            mock.patch.dict(globals(), REPO=Path(name), run_suite=lambda _report: (1, "")),
+            mock.patch.object(shutil, "rmtree"),
+            mock.patch.object(sys, "argv", ["e2e_selftest.py"]),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            return main() != 0
 
 
 def main() -> int:
