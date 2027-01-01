@@ -101,7 +101,7 @@ fn app_snapshot_serves_the_default_file() {
 
     assert_eq!(outcome.code, 0);
     assert_eq!(stdout_of(&outcome), r#"{"schemaVersion":1}"#);
-    assert!(outcome.stderr.is_empty());
+    assert_eq!(outcome.stderr, "");
 }
 
 #[test]

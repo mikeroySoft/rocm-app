@@ -46,6 +46,7 @@ import { createConnection } from "node:net";
 import { platform } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SevereServiceError } from "webdriverio";
 
 import { SCENARIOS, SPEC_SCENARIOS, type Scenario } from "./scenarios";
 
@@ -289,9 +290,9 @@ export async function startDriver(
   // *previous* run's environment: the wrong scenario, the wrong isolated
   // roots, and a journal nobody is reading. WebDriver connects happily and
   // every spec then fails for a reason that has nothing to do with the app.
-  // Refuse instead of inheriting someone else's server.
+  // Only SevereServiceError stops the WebdriverIO launcher in onPrepare.
   if (await portOpen(port)) {
-    throw new Error(
+    throw new SevereServiceError(
       `127.0.0.1:${port} is already in use. A tauri-driver from an earlier run is ` +
         "probably still alive; stop it, or set ROCM_E2E_PORT to a free port.",
     );

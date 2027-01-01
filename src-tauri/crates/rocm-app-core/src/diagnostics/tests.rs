@@ -305,7 +305,7 @@ fn diagnostics_empty_states_are_told_apart() {
             detail: String::new(),
         },
     ] {
-        assert!(!reason.message().is_empty());
+        assert_ne!(reason.message(), "");
     }
 }
 
@@ -651,7 +651,7 @@ fn diagnostics_the_headline_is_keyed_by_state_not_producer_prose() {
         } else {
             assert!(view.detail.is_none());
         }
-        seen.push(view.headline.clone());
+        seen.push(view.headline);
     }
     seen.sort_unstable();
     seen.dedup();
@@ -716,7 +716,7 @@ fn diagnostics_confidence_is_derived_from_the_producers_thresholds() {
     );
     for finding in &view.findings {
         assert_eq!(finding.confidence_label, finding.confidence.label());
-        assert!(!finding.confidence_label.is_empty());
+        assert_ne!(finding.confidence_label, "");
         assert!(!finding.confidence_label.contains(char::is_numeric));
     }
     // `cleared` is carried, never re-derived: the producer already decided.
@@ -789,7 +789,7 @@ fn diagnostics_fix_block_refuses_every_case_the_ui_must_not_offer() {
     ];
     for (report, id, expected) in cases {
         assert_eq!(fix_block(&report, id), Some(expected), "id={id}");
-        assert!(!expected.message().is_empty());
+        assert_ne!(expected.message(), "");
     }
 
     // And the one case it must allow.
@@ -827,7 +827,7 @@ fn diagnostics_plan_refuses_a_fix_the_ui_would_never_have_offered() {
         let ControllerError::FixNotAllowed { reason } = error else {
             panic!("expected a fix refusal for {id}, got {error:?}");
         };
-        assert!(!reason.message().is_empty());
+        assert_ne!(reason.message(), "");
     }
 }
 
@@ -929,9 +929,9 @@ fn diagnostics_an_export_failure_round_trips_the_query_and_the_selection() {
     assert_eq!(failure.query, query);
     assert_eq!(failure.selected.as_deref(), Some("cli-audit:12"));
     assert_eq!(failure.detail, "permission denied");
-    assert!(!failure.message.is_empty());
-    assert!(!failure.recovery.id.is_empty());
-    assert!(!failure.recovery.label.is_empty());
+    assert_ne!(failure.message, "");
+    assert_ne!(failure.recovery.id, "");
+    assert_ne!(failure.recovery.label, "");
 
     // Through JSON too: the renderer is what hands this back on retry.
     let decoded: ExportFailure =

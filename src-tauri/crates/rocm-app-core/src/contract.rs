@@ -636,7 +636,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("golden {name} failed to decode: {e}"));
             assert_eq!(snapshot.schema_version, SUPPORTED_SCHEMA_VERSION);
             assert_eq!(snapshot.producer.name, "rocm-cli");
-            assert!(!snapshot.producer.build.is_empty());
+            assert_ne!(snapshot.producer.build, "");
             assert!(snapshot.observed_at_unix_ms > 0);
         }
     }
@@ -698,8 +698,14 @@ mod tests {
         let snapshot = decode(&golden("unsupported-wsl")).expect("decode");
         assert!(snapshot.platform.is_wsl);
         assert!(!snapshot.platform.install_allowed());
-        assert!(snapshot.eligible_actions.is_empty());
-        assert!(snapshot.offerable_actions().is_empty());
+        assert!(
+            snapshot.eligible_actions.is_empty(),
+            "an unsupported host was given eligible actions"
+        );
+        assert!(
+            snapshot.offerable_actions().is_empty(),
+            "an unsupported host was offered actions"
+        );
         assert_eq!(
             snapshot
                 .health
@@ -821,7 +827,7 @@ mod tests {
     fn contract_rejects_malformed_json() {
         let err = decode("{ not json").expect_err("must refuse");
         assert!(matches!(err, ContractError::Malformed { .. }));
-        assert!(!err.user_message().is_empty());
+        assert_ne!(err.user_message(), "");
     }
 
     #[test]
@@ -829,7 +835,7 @@ mod tests {
         let err = decode(r#"{"schemaVersion":1,"producer":{"name":"rocm-cli"}}"#)
             .expect_err("must refuse");
         assert!(matches!(err, ContractError::InvalidPayload { .. }));
-        assert!(!err.detail().is_empty());
+        assert_ne!(err.detail(), "");
     }
 
     #[test]
@@ -847,8 +853,8 @@ mod tests {
                 detail: "x".to_owned(),
             },
         ] {
-            assert!(!err.user_message().is_empty());
-            assert!(!err.detail().is_empty());
+            assert_ne!(err.user_message(), "");
+            assert_ne!(err.detail(), "");
             assert!(!err.user_message().contains("serde"), "leaked internals");
         }
     }
@@ -893,7 +899,7 @@ mod tests {
             vec![VersionTier::Nightly, VersionTier::Beta, VersionTier::Stable]
         );
         for entry in &catalog.entries {
-            assert!(!entry.version.is_empty());
+            assert_ne!(entry.version, "");
             assert!(matches!(entry.channel.as_str(), "release" | "nightly"));
             assert!(entry.index_url.starts_with("https://"));
         }
@@ -914,7 +920,10 @@ mod tests {
         let snapshot = decode(&golden("offline-stale")).expect("decode");
         let catalog = snapshot.available_versions.expect("catalog present");
         assert_eq!(catalog.state, AvailableVersionsState::Offline);
-        assert!(!catalog.entries.is_empty());
+        assert!(
+            !catalog.entries.is_empty(),
+            "the cached catalog has no entries"
+        );
     }
 
     /// A tier or state this build has never heard of decodes to
@@ -949,7 +958,10 @@ mod tests {
 
         assert_eq!(snapshot.legacy_rocm[1].origin, LegacyRocmOrigin::Loose);
         assert_eq!(snapshot.legacy_rocm[1].package_manager, None);
-        assert!(snapshot.legacy_rocm[1].packages.is_empty());
+        assert!(
+            snapshot.legacy_rocm[1].packages.is_empty(),
+            "the second install should list no packages"
+        );
         assert_eq!(snapshot.legacy_rocm[2].origin, LegacyRocmOrigin::Unknown);
     }
 
@@ -958,7 +970,10 @@ mod tests {
     #[test]
     fn contract_absent_legacy_rocm_decodes_empty() {
         let snapshot = decode(&golden("healthy")).expect("decode");
-        assert!(snapshot.legacy_rocm.is_empty());
+        assert!(
+            snapshot.legacy_rocm.is_empty(),
+            "an absent legacyRocm block should decode as empty"
+        );
     }
 
     /// An origin this build has never heard of decodes to `Unrecognised`
