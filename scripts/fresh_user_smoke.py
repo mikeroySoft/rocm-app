@@ -1716,7 +1716,19 @@ def report_login_item_case(
     # What the user did after an unfinished run is not that run's to undo.
     moved = {run: (r"D:\Apps\rocm-app.exe --hidden", FakeRegistry.REG_SZ)}
     disabled = {**scratch, approved: (b"\x03" + bytes(range(11)), FakeRegistry.REG_BINARY)}
-    for label, chosen in (("moved", moved), ("removed", {}), ("disabled", disabled)):
+    # Under the scratch root, but not what the staged app registers.
+    bin_dir = root.resolve() / "bin"
+    replaced = {**scratch, run: (f"{bin_dir / 'other.exe'} --hidden", FakeRegistry.REG_SZ)}
+    visible = {**scratch, run: (str(bin_dir / "rocm-app.exe"), FakeRegistry.REG_SZ)}
+    extended = {**scratch, run: (f"{scratch[run][0]} --verbose", FakeRegistry.REG_SZ)}
+    for label, chosen in (
+        ("moved", moved),
+        ("removed", {}),
+        ("disabled", disabled),
+        ("pointed at another program", replaced),
+        ("stripped of its argument", visible),
+        ("given another argument", extended),
+    ):
         launch(original, chosen)
         kept = store.read_text(encoding="utf-8")
         live[os.getpid()] = next(starts), 0
@@ -1891,6 +1903,30 @@ def report_overlap_case(
         pass
     if read_login_record()["values"] is not None:
         wrong.append("a prepare that failed kept the login item")
+
+    def spared(label: str, run_dir: Path, kept: Path) -> None:
+        before = kept.read_bytes()
+        try:
+            prepare(run_dir / "state", Report(), [], run_dir=run_dir)
+            wrong.append(f"{label}: went ahead")
+        except HarnessError:
+            pass
+        if not kept.is_file() or kept.read_bytes() != before:
+            wrong.append(f"{label}: {kept.name} is gone or changed")
+        if run_dir.with_name(f"{run_dir.name}.owner").exists():
+            wrong.append(f"{label}: claimed the directory")
+
+    unrelated = tmp / "unrelated"
+    unrelated.mkdir()
+    (unrelated / "keep.txt").write_text("keep\n", encoding="utf-8")
+    link = tmp / "link"
+    if os.name == "nt":  # a junction, which needs no privilege
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(unrelated)],
+                       stdout=subprocess.DEVNULL, check=True)
+    else:
+        link.symlink_to(unrelated)
+    spared("run directory that is a link", link, unrelated / "keep.txt")
+    spared("run directory that holds the recovery store", user_profile(), login_item_store())
 
     if wrong:
         failures.append("same-root overlap")

@@ -42,6 +42,8 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
+import fresh_user_smoke as smoke
+
 REPO = Path(__file__).resolve().parent.parent
 CONFIG = "tests/e2e/wdio.selftest.conf.ts"
 #: New every time, so nothing another run left behind can pass for this run's
@@ -208,7 +210,12 @@ def self_test(report: Report) -> int:
         verdict = not outcome.failures
         report.check(verdict == expected, f"{label}: {'accepted' if verdict else 'rejected'}")
     report.check(
-        other_run_is_left_alone(), "another run's directory is neither its proof nor cleared"
+        directory_after_main(taken=True) == (False, True),
+        "a directory another run has taken is neither this run's proof nor cleared",
+    )
+    report.check(
+        directory_after_main(taken=False) == (True, False),
+        "a passing run clears its own directory",
     )
     report.check(
         SENTINEL.search("x ROCM-E2E-SENTINEL-0123abcd y") is not None,
@@ -221,28 +228,36 @@ def self_test(report: Report) -> int:
     return report.finish()
 
 
-def other_run_is_left_alone() -> bool:
-    """A second run while another is going, which wdio refuses to start.
+def directory_after_main(taken: bool) -> tuple[bool, bool]:
+    """Whether a run passes, and whether its directory is still whole after it.
 
-    The other run's directory holds everything a passing one leaves. It must
-    not vouch for this run, and the other run still needs it.
+    The directory holds everything a passing run leaves. When it is `taken`,
+    another live run got hold of it, under the same run id, the moment wdio
+    exited: it must not vouch for this run, and that one still needs it.
     """
     with tempfile.TemporaryDirectory() as name:
-        root = Path(name) / "test-results" / "e2e" / "selftest"
+        root = Path(name) / "test-results" / "e2e" / RUN_ID
         kept = root / "artifacts" / "kept"
         kept.mkdir(parents=True)
         for artifact in REQUIRED_ARTIFACTS:
             (kept / artifact).write_text("x" * 2048)
         (root / "attempts.log").write_text("attempt\n" * EXPECTED_ATTEMPTS)
         (root / ISOLATION_PROOF).write_text("isolation held\n")
-        held = sorted(root.rglob("*"))
+        held = sorted(root.parent.rglob("*"))
+
+        def suite(_report: Report) -> tuple[int, str]:
+            if taken:
+                smoke.claim_run(root, os.getpid())
+                held[:] = sorted(root.parent.rglob("*"))
+            return 1, ""
+
         with (
-            mock.patch.dict(globals(), REPO=Path(name), run_suite=lambda _report: (1, "")),
+            mock.patch.dict(globals(), REPO=Path(name), run_suite=suite),
             mock.patch.object(sys, "argv", ["e2e_selftest.py"]),
             contextlib.redirect_stdout(io.StringIO()),
         ):
-            refused = main() != 0
-        return refused and sorted(root.rglob("*")) == held
+            passed = main() == 0
+        return passed, root.is_dir() and sorted(root.parent.rglob("*")) == held
 
 
 def main() -> int:
