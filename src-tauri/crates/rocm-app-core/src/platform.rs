@@ -186,7 +186,7 @@ mod tests {
     fn every_ineligible_host_explains_itself() {
         for host in [HostPlatform::Wsl, HostPlatform::Unsupported] {
             let reason = host.unsupported_reason().expect("must explain refusal");
-            assert!(!reason.is_empty());
+            assert_ne!(reason, "");
         }
         assert!(HostPlatform::Windows.unsupported_reason().is_none());
         assert!(HostPlatform::Linux.unsupported_reason().is_none());

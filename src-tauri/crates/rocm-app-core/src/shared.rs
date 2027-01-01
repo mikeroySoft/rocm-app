@@ -63,12 +63,12 @@ mod tests {
     fn shared_telemetry_types_link() {
         let metrics = GpuMetrics::default();
         assert_eq!(metrics.vram_used_mb, 0);
-        assert!(metrics.device_id.is_empty());
+        assert_eq!(metrics.device_id, "");
 
         let snapshot = Snapshot::default();
         assert!(snapshot.gpus.is_empty());
 
         let collector = SysfsGpuCollector::new();
-        assert!(!collector.name().is_empty());
+        assert_ne!(collector.name(), "");
     }
 }

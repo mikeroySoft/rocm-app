@@ -1272,8 +1272,8 @@ mod tests {
             },
         ] {
             let command_error = CommandError::from(error);
-            assert!(!command_error.code.is_empty());
-            assert!(!command_error.message.is_empty());
+            assert_ne!(command_error.code, "");
+            assert_ne!(command_error.message, "");
             assert!(
                 !command_error.code.contains(' '),
                 "codes are machine-readable"
@@ -1457,7 +1457,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(!messages.is_empty());
+        assert!(!messages.is_empty(), "no stage event was emitted");
         for message in &messages {
             assert!(!message.contains("--prefix"), "{message}");
             assert!(!message.contains("private-folder"), "{message}");
