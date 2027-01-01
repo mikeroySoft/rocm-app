@@ -73,16 +73,18 @@ profile.
 An isolated Windows profile needs real `AppData\Roaming` and `AppData\Local`
 directories under its `USERPROFILE`. The app resolves its data directory
 through `SHGetKnownFolderPath`, which ignores `APPDATA` and fails when the
-directory is missing. That is the diagnosis, from source and not yet confirmed
-by a Windows run, for sessions that died with "invalid session id: session
-deleted as the browser has closed the connection" (#50): the app exits during
-setup, after the driver has attached.
+directory is missing. Without them every session died with "invalid session id:
+session deleted as the browser has closed the connection" (#50): the app exits
+during setup, after the driver has attached.
 
 The registry cannot be isolated that way: `HKCU` is always the logged-on
 user's, and a release build registers itself to start at login. So
 `fresh_user_smoke.py --prepare` records the login item and `--verify` puts it
-back, including its absence. A run killed before `--verify` leaves the test
-copy registered; run `--verify` on its root to restore it.
+back, including its absence, or fails. The record is
+`%LOCALAPPDATA%\rocm-app-e2e\login-item.txt`, outside the scratch root. A run
+killed before `--verify` leaves the test copy registered until the next
+`--prepare`, which restores the recorded login item before recording again;
+running `--verify` on the killed run's root does the same.
 
 ## Test layers
 

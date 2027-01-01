@@ -90,7 +90,11 @@ LOGIN_ITEM_KEYS = (
     r"Software\Microsoft\Windows\CurrentVersion\Run",
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run",
 )
-LOGIN_ITEM_RECORD = "login-item.txt"
+# The real values while a run is out, kept with the user's own files: the scratch
+# root gets deleted, and what it holds must not decide what the registry gets.
+LOGIN_ITEM_STORE = Path(
+    os.path.expanduser("~"), "AppData", "Local", "rocm-app-e2e", "login-item.txt"
+)
 
 # Every variable that has to point inside the scratch root, and the
 # subdirectory each one gets. `HOME`/`USERPROFILE` share a directory on
@@ -308,25 +312,57 @@ def read_login_item(subkey: str) -> tuple[object, int] | None:
         return None
 
 
-def record_login_item(root: Path) -> None:
-    """Remember the real login item before the app under test can replace it."""
-    if winreg is None:
-        return
-    saved = {subkey: read_login_item(subkey) for subkey in LOGIN_ITEM_KEYS}
-    # A Python literal, because one of the two values is bytes.
-    (root / LOGIN_ITEM_RECORD).write_text(repr(saved), encoding="utf-8")
+def read_login_record() -> dict | None:
+    """The last run's record, or None when no run has made one.
 
-
-def restore_login_item(root: Path, report: Report) -> None:
-    """Put the recorded login item back, once.
-
-    The record is deleted afterwards, so verifying an old root again cannot
-    undo a choice the user has made since.
+    `values` is None once they are back in the registry, so verifying an old
+    root again cannot undo a choice the user has made since.
     """
-    record = root / LOGIN_ITEM_RECORD
-    if winreg is None or not record.is_file():
-        return
-    for subkey, saved in ast.literal_eval(record.read_text(encoding="utf-8")).items():
+    try:
+        text = LOGIN_ITEM_STORE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    try:
+        record = ast.literal_eval(text)
+        if record["values"] is None or set(record["values"]) == set(LOGIN_ITEM_KEYS):
+            return record
+    except (KeyError, SyntaxError, TypeError, ValueError):
+        pass
+    raise HarnessError(f"{LOGIN_ITEM_STORE} is not a login item record")
+
+
+def write_login_record(record: dict) -> None:
+    LOGIN_ITEM_STORE.parent.mkdir(parents=True, exist_ok=True)
+    # Replaced whole: this is the only copy of the user's values.
+    partial = LOGIN_ITEM_STORE.with_suffix(".partial")
+    # A Python literal, because one of the two values is bytes.
+    partial.write_text(repr(record), encoding="utf-8")
+    os.replace(partial, LOGIN_ITEM_STORE)
+
+
+def record_login_item(base: Path, report: Report) -> str | None:
+    """Remember the real login item before the app under test can replace it.
+
+    Returns the id that ties the record to this prepared root.
+    """
+    if winreg is None:
+        return None
+    if base in LOGIN_ITEM_STORE.parents:
+        raise HarnessError(f"{LOGIN_ITEM_STORE} is inside the root; prepare outside isolation")
+    previous = read_login_record()
+    if previous and previous["values"] is not None:
+        # That run was killed, and what is registered now may be its scratch copy.
+        report.note(f"restoring the login item from an unfinished run: {previous['root']}")
+        restore_login_item(previous, report)
+    run = secrets.token_hex(8)
+    values = {subkey: read_login_item(subkey) for subkey in LOGIN_ITEM_KEYS}
+    write_login_record({"root": str(base), "run": run, "values": values})
+    return run
+
+
+def restore_login_item(record: dict, report: Report) -> None:
+    """Put the recorded values back, and keep them on record until they are."""
+    for subkey, saved in record["values"].items():
         if read_login_item(subkey) == saved:
             continue
         with winreg.OpenKey(
@@ -337,8 +373,29 @@ def restore_login_item(root: Path, report: Report) -> None:
             else:
                 value, kind = saved
                 winreg.SetValueEx(key, LOGIN_ITEM_NAME, 0, kind, value)
+        if read_login_item(subkey) != saved:
+            raise HarnessError(f"HKCU\\{subkey} did not keep the restored login item")
         report.ok(f"login item {'removed from' if saved is None else 'restored in'} HKCU\\{subkey}")
-    record.unlink()
+    write_login_record({**record, "values": None})
+
+
+def check_login_item(base: Path, run: object, report: Report) -> None:
+    """The real login item is back, or the run fails.
+
+    `run` comes from the scratch root, so it only selects: the values written
+    are the ones this script recorded itself.
+    """
+    if winreg is None:
+        return
+    try:
+        record = read_login_record()
+        if record is None or (record["root"], record["run"]) != (str(base), run):
+            report.fail(f"login item not checked: {LOGIN_ITEM_STORE} has no record of this run")
+        elif record["values"] is not None:
+            restore_login_item(record, report)
+            report.ok("login item is what it was before the run")
+    except (HarnessError, OSError) as error:
+        report.fail(f"login item not restored, values kept in {LOGIN_ITEM_STORE}: {error}")
 
 
 # --------------------------------------------------------------------------
@@ -352,7 +409,6 @@ def prepare(root: Path, report: Report, user_dirs: list[Path] | None = None) -> 
     for directory in env_dirs(base):
         directory.mkdir(parents=True, exist_ok=True)
     report.ok(f"created {len(env_dirs(base))} isolated directories under {base}")
-    record_login_item(base)
 
     candidates = real_user_dirs() if user_dirs is None else [Path(p) for p in user_dirs]
     sentinels = []
@@ -372,7 +428,12 @@ def prepare(root: Path, report: Report, user_dirs: list[Path] | None = None) -> 
         if not entry["marker"]:
             report.note(f"pre-existing unmarked file left untouched: {entry['path']}")
 
-    manifest = {"root": str(base), "env": isolation_env(base), "sentinels": sentinels}
+    manifest = {
+        "root": str(base),
+        "env": isolation_env(base),
+        "sentinels": sentinels,
+        "loginItemRun": record_login_item(base, report),
+    }
     (base / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
 
@@ -514,10 +575,10 @@ def check_usage(root: Path, allow_unused: bool, report: Report) -> None:
 
 def verify(root: Path, scans: list[Path], allow_unused: bool, report: Report) -> None:
     base = root.resolve()
-    restore_login_item(base, report)
     manifest = load_manifest(base)
     sentinels = list(manifest.get("sentinels", []))
     report.head(f"verify {base}")
+    check_login_item(base, manifest.get("loginItemRun"), report)
     check_sentinels(sentinels, report)
     markers = [str(s["marker"]) for s in sentinels if s.get("marker")]
     scan_for_leaks(
@@ -914,6 +975,7 @@ def smoke(args: argparse.Namespace) -> int:
     root = Path(tempfile.mkdtemp(prefix="rocm-fresh-user-", dir=_tmp_base()))
     app_proc: subprocess.Popen | None = None
     xvfb_proc: subprocess.Popen | None = None
+    manifest: dict[str, object] | None = None
     skipped = ""
     try:
         state_before: dict[str, str] = {}
@@ -932,7 +994,7 @@ def smoke(args: argparse.Namespace) -> int:
                 f"recorded real registry/config/cache: {recorded} file(s) "
                 f"under {len(targets)} watched path(s)"
             )
-        prepare(root, report)
+        manifest = prepare(root, report)
         env = dict(os.environ)
         env.update(isolation_env(root))
         staged = stage_binaries(root, args.app, cli, env, report, fixture=not real)
@@ -957,9 +1019,9 @@ def smoke(args: argparse.Namespace) -> int:
         # the next run's display number.
         stop_process(app_proc)
         stop_process(xvfb_proc)
-        # Also here, for a run that never reached `verify`. Before the root is
-        # removed: if this raises, the record is still there to restore from.
-        restore_login_item(root, report)
+        # Also here, for a run that never reached `verify`.
+        if manifest is not None:
+            check_login_item(root.resolve(), manifest["loginItemRun"], report)
         if args.keep:
             report.note(f"kept scratch root {root}")
         else:
@@ -970,7 +1032,7 @@ def smoke(args: argparse.Namespace) -> int:
     else:
         report.head(f"{len(report.failures)} failure(s)" if report.failures else "isolation held")
     report.emit()
-    return 0 if skipped else (1 if report.failures else 0)
+    return 1 if report.failures else 0
 
 
 # --------------------------------------------------------------------------
@@ -1038,7 +1100,7 @@ def self_test() -> int:
 
     with (
         tempfile.TemporaryDirectory(prefix="rocm-fresh-user-selftest-", dir=_tmp_base()) as name,
-        synthetic_login_item(),
+        synthetic_login_item(Path(name) / "login-item.txt"),
     ):
         tmp = Path(name)
 
@@ -1247,15 +1309,15 @@ class FakeRegistry:
 
 
 @contextlib.contextmanager
-def synthetic_login_item():
+def synthetic_login_item(store: Path):
     """Every prepare/verify inside sees a fake registry, never the real one."""
-    global winreg
-    real = winreg
-    winreg = FakeRegistry()
+    global winreg, LOGIN_ITEM_STORE
+    real = winreg, LOGIN_ITEM_STORE
+    winreg, LOGIN_ITEM_STORE = FakeRegistry(), store
     try:
         yield
     finally:
-        winreg = real
+        winreg, LOGIN_ITEM_STORE = real
 
 
 def report_login_item_case(root: Path, report: Report, failures: list[str]) -> None:
@@ -1329,6 +1391,15 @@ def report_login_item_case(root: Path, report: Report, failures: list[str]) -> N
     expect("registry refused the restore", root, scratch, passes=False)
     winreg.locked = False
     expect("restore retried", root, original)
+
+    launch(original, scratch)
+    record = LOGIN_ITEM_STORE.read_text(encoding="utf-8")
+    edited = ast.literal_eval(record)
+    edited["values"][r"Software\Other"] = installed
+    LOGIN_ITEM_STORE.write_text(repr(edited), encoding="utf-8")
+    expect("record names another key", root, scratch, passes=False)
+    LOGIN_ITEM_STORE.write_text(record, encoding="utf-8")
+    expect("record intact again", root, original)
 
     if wrong:
         failures.append("login item")

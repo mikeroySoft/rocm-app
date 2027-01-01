@@ -60,6 +60,11 @@ REQUIRED_ARTIFACTS = (
     "tauri-driver.log",
 )
 
+#: `onComplete` in `tests/e2e/wdio.conf.ts` writes this only after
+#: `fresh_user_smoke.py --verify` passed, which includes putting the real
+#: Windows login item back. The exit code cannot tell: this run is always red.
+ISOLATION_PROOF = "isolation-verify.txt"
+
 SENTINEL = re.compile(r"ROCM-E2E-SENTINEL-[0-9a-f]+")
 
 
@@ -139,6 +144,7 @@ def check_outcome(report: Report, root: Path, code: int) -> int:
         attempts == EXPECTED_ATTEMPTS,
         f"the spec ran {attempts} time(s); the bound allows exactly {EXPECTED_ATTEMPTS}",
     )
+    report.check((root / ISOLATION_PROOF).is_file(), "isolation was verified after the failing run")
     return attempts
 
 
